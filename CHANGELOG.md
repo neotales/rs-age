@@ -5,6 +5,17 @@ All notable changes to `neotales-age` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.0-alpha.3] - 2026-12-03
+
+### Security
+
+- Updated `curve25519-dalek` to `5.1.0` in `Cargo.lock` to address `RUSTSEC-2026-0620` (Scalar Multiplication Arithmetic Bug in AVX-512 Backend).
+
+### Changed
+
+- Updated `sha2` from yanked `0.11.2` to `0.11.3` in `Cargo.lock`.
+- Updated `neotales-x509` dependency from `0.0.0-alpha.2` to `0.0.0-alpha.3`.
+
 ## [0.0.0-alpha.2] - 2026-11-25
 
 ### Security
