@@ -382,7 +382,7 @@ fn rejects_mixed_scrypt_recipient() {
 
 #[test]
 fn ssh_rsa_round_trips() {
-    let mut rng = getrandom_v04::rand_core::UnwrapErr(getrandom_v04::SysRng);
+    let mut rng = getrandom::rand_core::UnwrapErr(getrandom::SysRng);
     let private = PrivateKey::new(&mut rng, 2048).expect("RSA key");
     let public_line = SshRsaKey::export_public_key(&private.to_public_key()).expect("public line");
     let recipient = AgeRecipient::from_ssh_public_key(&public_line).expect("recipient");

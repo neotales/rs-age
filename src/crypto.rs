@@ -154,7 +154,7 @@ pub(crate) fn public_key_fingerprint(public_key: &[u8]) -> String {
 /// Encrypts with RSA-OAEP-SHA-256 and the age SSH RSA label.
 pub(crate) fn rsa_oaep_encrypt(key: &RsaPublicKey, message: &[u8]) -> Result<Vec<u8>> {
     let padding = Oaep::<Sha256>::new_with_label(SSH_RSA_LABEL.to_vec());
-    let mut rng = getrandom_v04::rand_core::UnwrapErr(getrandom_v04::SysRng);
+    let mut rng = getrandom::rand_core::UnwrapErr(getrandom::SysRng);
     key.encrypt(&mut rng, padding, message)
         .map_err(|_| AgeError::Crypto("RSA OAEP encryption"))
 }
@@ -165,7 +165,7 @@ pub(crate) fn rsa_oaep_decrypt(key: &PrivateKey, ciphertext: &[u8]) -> Result<Ve
         return Err(AgeError::AuthenticationFailed);
     }
     let padding = Oaep::<Sha256>::new_with_label(SSH_RSA_LABEL.to_vec());
-    let mut rng = getrandom_v04::rand_core::UnwrapErr(getrandom_v04::SysRng);
+    let mut rng = getrandom::rand_core::UnwrapErr(getrandom::SysRng);
     key.decrypt_blinded(&mut rng, padding, ciphertext)
         .map_err(|_| AgeError::AuthenticationFailed)
 }
@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     fn rsa_oaep_round_trip_rejects_wrong_labels_and_malformed_ciphertexts() {
-        let mut rng = getrandom_v04::rand_core::UnwrapErr(getrandom_v04::SysRng);
+        let mut rng = getrandom::rand_core::UnwrapErr(getrandom::SysRng);
         let private_key =
             PrivateKey::new(&mut rng, 2048).expect("OS-backed RSA key generation should succeed");
         let public_key = private_key.to_public_key();
