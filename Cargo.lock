@@ -21,6 +21,7 @@ dependencies = [
  "cipher",
  "cpubits",
  "cpufeatures",
+ "zeroize",
 ]
 
 [[package]]
@@ -622,6 +623,7 @@ dependencies = [
  "pkcs8",
  "shake",
  "signature",
+ "zeroize",
 ]
 
 [[package]]
@@ -653,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-age"
-version = "0.0.0-alpha.5"
+version = "0.0.0-alpha.6"
 dependencies = [
  "aes",
  "base64",
@@ -679,15 +681,16 @@ dependencies = [
 
 [[package]]
 name = "neotales-x509"
-version = "0.0.0-alpha.4"
+version = "0.0.0-alpha.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "119b760cb4de740f7a29cfe68b2697f03f86719a4818fbd878641d29a0e0876c"
+checksum = "a74d842c34e1eb7f2df6a52198523cd51d2167d10e16c999c4baceb5360981e7"
 dependencies = [
  "aes",
  "base64",
  "blowfish",
  "ctr",
  "ed25519-dalek",
+ "getrandom 0.4.3",
  "ml-dsa",
  "p256",
  "p384",
@@ -697,6 +700,7 @@ dependencies = [
  "sha2",
  "subtle",
  "time",
+ "x509-parser",
  "zeroize",
 ]
 
@@ -924,9 +928,9 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "rcgen"
-version = "0.14.10"
+version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
+checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "pem",
  "ring",
