@@ -22,7 +22,7 @@
 // has no public API to document, so the lint firing here is noise rather than a
 // finding. Scoped to this file, so an undocumented public item in the crate is
 // still reported.
-#![allow(missing_docs)]
+#![allow(missing_docs, deprecated)]
 
 use std::{
     io::{self, Cursor, Write},
@@ -263,7 +263,7 @@ fn first_stanza(output: &str, kind: &str) -> (Vec<String>, Vec<u8>) {
 /// call fails here instead of passing a type check.
 #[test]
 fn plugin_recipient_factory_wraps_a_real_file_key() {
-    let key = AgeKey::generate().expect("key");
+    let key = AgeKey::generate_x25519().expect("key");
     let identity = AgeIdentity::from_private_key(&key.private_key).expect("identity");
     let (_, public_key) = bech32::decode(&key.public_key).expect("public key payload");
     let encoding = encode_recipient("example", &public_key).expect("plugin recipient encoding");
@@ -345,7 +345,7 @@ fn plugin_recipient_factory_wraps_a_real_file_key() {
 /// real recipient, so the 16 bytes that come back are the ones that went in.
 #[test]
 fn plugin_identity_factory_unwraps_a_real_file_key() {
-    let key = AgeKey::generate().expect("key");
+    let key = AgeKey::generate_x25519().expect("key");
     let recipient = AgeRecipient::from_public_key(&key.public_key).expect("recipient");
     let (_, private_key) = bech32::decode(&key.private_key).expect("private key payload");
     let encoding = encode_identity("example", &private_key).expect("plugin identity encoding");

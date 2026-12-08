@@ -95,8 +95,8 @@ impl fmt::Debug for AgeRecipient {
         match self {
             Self::X25519 { .. } => formatter.write_str("X25519"),
             Self::Hybrid { .. } => formatter.write_str("mlkem768x25519"),
-            Self::P256Tag { .. } => formatter.write_str("p256tag"),
-            Self::MlKem768P256Tag { .. } => formatter.write_str("mlkem768p256tag"),
+            Self::P256Tag { .. } => formatter.write_str("p256tagv2"),
+            Self::MlKem768P256Tag { .. } => formatter.write_str("mlkem768p256tagv2"),
             Self::Scrypt { work_factor, .. } => {
                 write!(formatter, "scrypt(work_factor={work_factor})")
             }
@@ -156,6 +156,21 @@ impl AgeRecipient {
         }
     }
 
+    /// Parses a post-quantum age Bech32 public key (`age1pq1...` or `age1tagpq1...`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgeError::InvalidKey`] when the Bech32 value is malformed or
+    /// encodes a classic non-post-quantum recipient.
+    pub fn from_post_quantum_public_key(public_key: impl AsRef<str>) -> Result<Self> {
+        let recipient = Self::from_public_key(public_key)?;
+        if recipient.is_post_quantum() {
+            Ok(recipient)
+        } else {
+            Err(AgeError::InvalidKey("recipient is not post-quantum"))
+        }
+    }
+
     /// Parses either tagged Bech32 recipient format.
     ///
     /// The classic format uses the `age1tag1` HRP and the hybrid format uses
@@ -183,6 +198,7 @@ impl AgeRecipient {
     ///
     /// Returns [`AgeError::InvalidKey`] unless the input has the `age1tag1`
     /// HRP and contains a valid compressed P-256 public key.
+    #[deprecated(note = "P-256 keys are not post-quantum; use from_tagged_hybrid_public_key")]
     pub fn from_p256_tag_public_key(public_key: impl AsRef<str>) -> Result<Self> {
         let recipient = Self::from_public_key(public_key)?;
         if matches!(&recipient, Self::P256Tag { .. }) {
@@ -198,6 +214,7 @@ impl AgeRecipient {
     ///
     /// Returns [`AgeError::InvalidKey`] unless the input is a valid 33-byte
     /// compressed P-256 point.
+    #[deprecated(note = "P-256 keys are not post-quantum; use from_tagged_hybrid_public_key_bytes")]
     pub fn from_p256_tag_public_key_bytes(public_key: impl AsRef<[u8]>) -> Result<Self> {
         Ok(Self::P256Tag {
             public_key: tagged::classic_public_key_from_bytes(public_key.as_ref())?,
@@ -251,6 +268,7 @@ impl AgeRecipient {
     /// key material.
     pub fn from_tag_public_key_bytes(public_key: impl AsRef<[u8]>) -> Result<Self> {
         match public_key.as_ref().len() {
+            #[allow(deprecated)]
             tagged::CLASSIC_PUBLIC_KEY_LENGTH => Self::from_p256_tag_public_key_bytes(public_key),
             tagged::HYBRID_PUBLIC_KEY_LENGTH => {
                 Self::from_tagged_hybrid_public_key_bytes(public_key)
@@ -273,7 +291,9 @@ impl AgeRecipient {
     /// # Errors
     ///
     /// Returns the same errors as [`AgeRecipient::from_p256_tag_public_key`].
+    #[deprecated(note = "P-256 keys are not post-quantum; use from_tagged_hybrid_public_key")]
     pub fn from_tagged_p256_public_key(public_key: impl AsRef<str>) -> Result<Self> {
+        #[allow(deprecated)]
         Self::from_p256_tag_public_key(public_key)
     }
 
@@ -282,7 +302,9 @@ impl AgeRecipient {
     /// # Errors
     ///
     /// Returns the same errors as [`AgeRecipient::from_p256_tag_public_key_bytes`].
+    #[deprecated(note = "P-256 keys are not post-quantum; use from_tagged_hybrid_public_key_bytes")]
     pub fn from_p256_tag(public_key: impl AsRef<[u8]>) -> Result<Self> {
+        #[allow(deprecated)]
         Self::from_p256_tag_public_key_bytes(public_key)
     }
 
@@ -291,7 +313,9 @@ impl AgeRecipient {
     /// # Errors
     ///
     /// Returns the same errors as [`AgeRecipient::from_p256_tag_public_key_bytes`].
+    #[deprecated(note = "P-256 keys are not post-quantum; use from_tagged_hybrid_public_key_bytes")]
     pub fn from_tagged_p256_public_key_bytes(public_key: impl AsRef<[u8]>) -> Result<Self> {
+        #[allow(deprecated)]
         Self::from_p256_tag_public_key_bytes(public_key)
     }
 
@@ -383,14 +407,17 @@ impl AgeRecipient {
     }
 
     /// Creates a native recipient from raw X25519 bytes.
+    #[deprecated(note = "X25519 keys are not post-quantum; use from_hybrid_public_key_bytes")]
     #[must_use]
     pub fn from_x25519_bytes(public_key: [u8; 32]) -> Self {
         Self::X25519 { public_key }
     }
 
     /// Alias for [`AgeRecipient::from_x25519_bytes`].
+    #[deprecated(note = "X25519 keys are not post-quantum; use from_hybrid_public_key_bytes")]
     #[must_use]
     pub fn from_x25519(public_key: [u8; 32]) -> Self {
+        #[allow(deprecated)]
         Self::from_x25519_bytes(public_key)
     }
 
@@ -439,15 +466,18 @@ impl AgeRecipient {
     ///
     /// Returns [`AgeError`] for unsupported, malformed, undersized, or
     /// non-canonical SSH keys.
+    #[deprecated(note = "SSH keys are not post-quantum; use from_post_quantum_public_key")]
     pub fn from_ssh_public_key(public_key: impl AsRef<str>) -> Result<Self> {
         let trimmed = public_key.as_ref().trim();
         let has_kind = |kind: &str| trimmed.split_whitespace().any(|field| field == kind);
         if has_kind("ssh-ed25519") {
             let key = SshEd25519Key::parse_public_key(trimmed)?;
+            #[allow(deprecated)]
             return Ok(Self::from_ssh_ed25519_key(key));
         }
         if has_kind("ssh-rsa") {
             let key = SshRsaKey::parse_public_key(trimmed)?;
+            #[allow(deprecated)]
             return Ok(Self::from_ssh_rsa_key(key));
         }
         Err(AgeError::InvalidKey(
@@ -461,12 +491,15 @@ impl AgeRecipient {
     ///
     /// Returns [`AgeError`] for an unsupported, malformed, undersized, or
     /// non-canonical RSA SSH public key.
+    #[deprecated(note = "SSH keys are not post-quantum; use from_post_quantum_public_key")]
     pub fn from_ssh_rsa_public_key(public_key: impl AsRef<str>) -> Result<Self> {
         let key = SshRsaKey::parse_public_key(public_key)?;
+        #[allow(deprecated)]
         Ok(Self::from_ssh_rsa_key(key))
     }
 
     /// Creates an SSH Ed25519 recipient from parsed key material.
+    #[deprecated(note = "SSH keys are not post-quantum; use from_post_quantum_public_key")]
     #[must_use]
     pub fn from_ssh_ed25519_key(key: SshEd25519PublicKey) -> Self {
         Self::SshEd25519 {
@@ -476,6 +509,7 @@ impl AgeRecipient {
     }
 
     /// Creates an SSH RSA recipient from parsed key material.
+    #[deprecated(note = "SSH keys are not post-quantum; use from_post_quantum_public_key")]
     #[must_use]
     pub fn from_ssh_rsa_key(key: SshRsaPublicKey) -> Self {
         Self::SshRsa {
@@ -490,8 +524,8 @@ impl AgeRecipient {
         match self {
             Self::X25519 { .. } => "X25519",
             Self::Hybrid { .. } => "mlkem768x25519",
-            Self::P256Tag { .. } => "p256tag",
-            Self::MlKem768P256Tag { .. } => "mlkem768p256tag",
+            Self::P256Tag { .. } => "p256tagv2",
+            Self::MlKem768P256Tag { .. } => "mlkem768p256tagv2",
             Self::Scrypt { .. } => "scrypt",
             Self::SshEd25519 { .. } => "ssh-ed25519",
             Self::SshRsa { .. } => "ssh-rsa",
@@ -510,10 +544,11 @@ impl AgeRecipient {
         matches!(self, Self::Hybrid { .. } | Self::MlKem768P256Tag { .. })
     }
 
-    /// Returns whether this is a post-quantum hybrid recipient.
+    /// Returns whether this recipient is post-quantum safe (`mlkem768x25519`,
+    /// `mlkem768p256tagv2`, or `scrypt`).
     #[must_use]
     pub fn is_post_quantum(&self) -> bool {
-        self.is_hybrid()
+        self.is_hybrid() || self.is_scrypt()
     }
 
     /// Returns whether this is one of the tagged recipient formats.
@@ -540,11 +575,36 @@ impl AgeRecipient {
         self.is_tagged_hybrid()
     }
 
-    /// Computes the four-byte tag for an HPKE encapsulated key.
+    /// Computes the four-byte v2 tag (`p256tagv2` / `mlkem768p256tagv2`) for an
+    /// HPKE encapsulated key.
     ///
-    /// This is the low-level operation used by the tagged stanza formats. The
-    /// encapsulated key must have the length required by the selected tagged
-    /// recipient type.
+    /// # Errors
+    ///
+    /// Returns [`AgeError::InvalidFormat`] for a malformed encapsulated key and
+    /// [`AgeError::Unsupported`] for non-tagged recipients.
+    pub fn tag_v2(&self, encapsulated_key: &[u8]) -> Result<Vec<u8>> {
+        self.tag_v2_bytes(encapsulated_key).map(|tag| tag.to_vec())
+    }
+
+    /// Computes the four-byte v2 tag (`TagV2`) as a fixed-size array.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`AgeRecipient::tag_v2`].
+    pub fn tag_v2_bytes(&self, encapsulated_key: &[u8]) -> Result<[u8; 4]> {
+        match self {
+            Self::P256Tag { public_key } => tagged::classic_tag_v2(public_key, encapsulated_key),
+            Self::MlKem768P256Tag { public_key } => {
+                tagged::hybrid_tag_v2(public_key, encapsulated_key)
+            }
+            _ => Err(AgeError::Unsupported("only tagged recipients have a tag")),
+        }
+    }
+
+    /// Computes the four-byte legacy v1 tag (`p256tag` / `mlkem768p256tag`) for
+    /// decrypting files encrypted prior to `TagV2`.
+    ///
+    /// New encryption uses [`AgeRecipient::tag_v2`].
     ///
     /// # Errors
     ///
@@ -592,7 +652,9 @@ impl AgeRecipient {
     #[must_use]
     pub fn labels(&self) -> &'static [&'static str] {
         match self {
-            Self::Hybrid { .. } | Self::MlKem768P256Tag { .. } => POSTQUANTUM_RECIPIENT_LABELS,
+            Self::Hybrid { .. } | Self::MlKem768P256Tag { .. } | Self::Scrypt { .. } => {
+                POSTQUANTUM_RECIPIENT_LABELS
+            }
             _ => NO_RECIPIENT_LABELS,
         }
     }

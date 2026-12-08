@@ -5,6 +5,33 @@ All notable changes to `neotales-age` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.0-alpha.5] - 2026-12-08
+
+### Security
+
+- Updated tagged hardware recipients (`age1tag1...` / `age1tagpq1...`) to emit `p256tagv2` and `mlkem768p256tagv2` stanzas (`TagV2`, C2SP#402), hashing the full recipient encoding into the 4-byte tag to prevent correlation attacks against v1 tags, while retaining `AgeRecipient::tag` for legacy decryption.
+- Sanitized control characters in plugin UI messages (`display_message`, `request_value`, `confirm`).
+
+### Changed
+
+- Flipped `AgeKey::generate()`, `create()`, and `new()` to generate post-quantum ML-KEM-768 + X25519 hybrid keys (`age1pq1...` / `AGE-SECRET-KEY-PQ-1...`) by default (`age v1.4.0` parity).
+- Updated `AgeRecipient::labels()`, `AgeRecipient::is_post_quantum()`, and `AgeIdentity::is_post_quantum()` so `scrypt` passphrases carry the `postquantum` label.
+- Updated `AgeRecipient::kind()` and `Debug` output for tagged recipients to `p256tagv2` and `mlkem768p256tagv2`.
+- Enforced the 1024-stanza recipient ceiling during encryption in addition to decryption.
+
+### Added
+
+- Added `AgeRecipient::from_post_quantum_public_key` and `parse_post_quantum_recipients` to accept only post-quantum recipients (`age1pq1...` / `age1tagpq1...`).
+- Added `AgeRecipient::tag_v2` and `AgeRecipient::tag_v2_bytes`.
+- Added `AgeFile::inspect`, `AgeFile::inspect_with_options`, `HeaderInspection`, and `PostQuantumStatus`.
+- Added deprecated `AgeKey::generate_x25519` and deprecation attributes on legacy classic-only encryption constructors (`X25519`, `p256tag`, `ssh-*`).
+
+## [0.0.0-alpha.4] - 2026-12-03
+
+### Changed
+
+- Updated `zeroize` requirement to `1.9.2`.
+
 ## [0.0.0-alpha.3] - 2026-12-03
 
 ### Security

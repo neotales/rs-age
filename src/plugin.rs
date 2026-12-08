@@ -886,6 +886,19 @@ fn read_client_stanza(
     result
 }
 
+fn sanitize_terminal_text(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw)
+        .chars()
+        .map(|ch| {
+            if ch.is_control() && ch != '\n' && ch != '\t' {
+                '\u{FFFD}'
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
 fn handle_client_interaction(
     connection: &mut ClientConnection,
     ui: &ClientUi,
@@ -898,7 +911,8 @@ fn handle_client_interaction(
     match stanza.r#type.as_str() {
         "msg" => {
             if let Some(callback) = &ui.display_message {
-                if callback(name, &String::from_utf8_lossy(&stanza.body)).is_ok() {
+                let message = sanitize_terminal_text(&stanza.body);
+                if callback(name, &message).is_ok() {
                     write_stanza(&mut connection.output, "ok", &[])?;
                 } else {
                     write_stanza(&mut connection.output, "fail", &[])?;
@@ -910,7 +924,8 @@ fn handle_client_interaction(
         "request-public" | "request-secret" => {
             let secret = stanza.r#type == "request-secret";
             if let Some(callback) = &ui.request_value {
-                if let Ok(value) = callback(name, &String::from_utf8_lossy(&stanza.body), secret) {
+                let prompt = sanitize_terminal_text(&stanza.body);
+                if let Ok(value) = callback(name, &prompt, secret) {
                     write_stanza_with_body(&mut connection.output, "ok", value.as_bytes())?;
                 } else {
                     write_stanza(&mut connection.output, "fail", &[])?;
@@ -931,12 +946,10 @@ fn handle_client_interaction(
                 Vec::new()
             };
             if let Some(callback) = &ui.confirm {
-                if let Ok(chosen) = callback(
-                    name,
-                    &String::from_utf8_lossy(&stanza.body),
-                    &String::from_utf8_lossy(&yes),
-                    &String::from_utf8_lossy(&no),
-                ) {
+                let prompt = sanitize_terminal_text(&stanza.body);
+                let yes_text = sanitize_terminal_text(&yes);
+                let no_text = sanitize_terminal_text(&no);
+                if let Ok(chosen) = callback(name, &prompt, &yes_text, &no_text) {
                     write_stanza(
                         &mut connection.output,
                         "ok",
@@ -1247,5 +1260,11 @@ mod tests {
         let error = super::plugin_response_error(b"secret-canary");
         assert!(!error.to_string().contains("secret-canary"));
         assert!(error.to_string().contains("invalid age plugin protocol"));
+    }
+
+    #[test]
+    fn control_characters_are_sanitized_in_ui_messages() {
+        let sanitized = super::sanitize_terminal_text(b"hello\x1b[31m\x07\t\nworld");
+        assert_eq!(sanitized, "hello\u{FFFD}[31m\u{FFFD}\t\nworld");
     }
 }

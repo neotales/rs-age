@@ -32,6 +32,26 @@ const TAG_LENGTH: usize = STREAM_TAG_LENGTH;
 const PAYLOAD_NONCE_LENGTH: usize = STREAM_NONCE_SIZE;
 const ARMOR_BINARY_LINE_LENGTH: usize = 48;
 
+/// Post-quantum assessment of an age file header returned by [`AgeFile::inspect`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PostQuantumStatus {
+    /// Every non-grease recipient stanza uses a known post-quantum construction.
+    Yes,
+    /// At least one recipient stanza uses a known classical-only construction.
+    No,
+    /// The header contains an unknown non-grease recipient stanza type.
+    Unknown,
+}
+
+/// Metadata parsed from an age header without decrypting the payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HeaderInspection {
+    /// Recipient stanza types in header order, excluding empty/padding grease types when queried separately.
+    pub stanza_types: Vec<String>,
+    /// Whether the recipient stanzas guarantee post-quantum security.
+    pub post_quantum: PostQuantumStatus,
+}
+
 /// Encryption and decryption entry points for age files.
 ///
 /// A unit struct holding no state, so its [`Debug`](std::fmt::Debug) output is
@@ -91,6 +111,9 @@ impl AgeFile {
             }
             expected_labels.get_or_insert(labels);
             stanzas.append(&mut wrapped);
+            if stanzas.len() > 1024 {
+                return Err(AgeError::LimitExceeded("too many recipient stanzas"));
+            }
         }
         let header = build_header(&stanzas, &file_key[..])?;
         let mut output = Vec::new();
@@ -203,6 +226,67 @@ impl AgeFile {
     /// Returns the same errors as [`AgeFile::encrypt`].
     pub fn encrypt_armored(plaintext: &[u8], recipients: &[AgeRecipient]) -> Result<String> {
         Ok(AgeArmor::encode(&Self::encrypt(plaintext, recipients)?))
+    }
+
+    /// Inspects an age file header (binary or armored) without decrypting the payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgeError`] when the armor or header is malformed.
+    pub fn inspect(ciphertext: &[u8]) -> Result<HeaderInspection> {
+        Self::inspect_with_options(ciphertext, AgeReadOptions::default())
+    }
+
+    /// Inspects an age file header using explicit read limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgeError`] when limits are invalid or the armor/header is malformed.
+    pub fn inspect_with_options(
+        ciphertext: &[u8],
+        options: AgeReadOptions,
+    ) -> Result<HeaderInspection> {
+        let options = options.validate()?;
+        let binary = if starts_with_begin_marker(ciphertext) {
+            let armored = std::str::from_utf8(ciphertext)
+                .map_err(|_| AgeError::InvalidFormat("armor is not UTF-8"))?;
+            Cow::Owned(AgeArmor::decode_with_options(armored, options)?)
+        } else {
+            Cow::Borrowed(ciphertext)
+        };
+        let (parsed, _) = parse_header(binary.as_ref(), options)?;
+        reject_mixed_scrypt(&parsed.stanzas)?;
+        let stanza_types: Vec<String> = parsed
+            .stanzas
+            .iter()
+            .map(|stanza| stanza.r#type.clone())
+            .collect();
+        let mut saw_pq = false;
+        let mut saw_classic = false;
+        let mut saw_unknown = false;
+        for kind in &stanza_types {
+            match kind.as_str() {
+                "mlkem768x25519" | "mlkem768p256tag" | "mlkem768p256tagv2" | "scrypt" => {
+                    saw_pq = true;
+                }
+                "X25519" | "ssh-ed25519" | "ssh-rsa" | "p256tag" | "p256tagv2" => {
+                    saw_classic = true;
+                }
+                other if other.ends_with("-grease") => {}
+                _ => saw_unknown = true,
+            }
+        }
+        let post_quantum = if saw_classic {
+            PostQuantumStatus::No
+        } else if saw_unknown || !saw_pq {
+            PostQuantumStatus::Unknown
+        } else {
+            PostQuantumStatus::Yes
+        };
+        Ok(HeaderInspection {
+            stanza_types,
+            post_quantum,
+        })
     }
 
     /// Decrypts binary or automatically detected ASCII-armored bytes.
@@ -522,6 +606,9 @@ fn create_temporary_output(output_path: &Path) -> Result<(std::path::PathBuf, Fi
 fn validate_recipients(recipients: &[AgeRecipient]) -> Result<()> {
     if recipients.is_empty() {
         return Err(AgeError::InvalidKey("at least one recipient is required"));
+    }
+    if recipients.len() > 1024 {
+        return Err(AgeError::LimitExceeded("too many recipient stanzas"));
     }
     if recipients.iter().any(AgeRecipient::is_scrypt) && recipients.len() != 1 {
         return Err(AgeError::MixedScrypt);

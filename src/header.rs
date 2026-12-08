@@ -67,12 +67,17 @@ pub(crate) struct ParsedHeader {
     pub(crate) mac: Vec<u8>,
 }
 
+const MAX_RECIPIENT_STANZAS: usize = 1024;
+
 /// Builds a complete age header from recipient stanzas and a file key.
 pub(crate) fn build_header(stanzas: &[Stanza], file_key: &[u8]) -> Result<Vec<u8>> {
     if stanzas.is_empty() || file_key.len() != 16 {
         return Err(AgeError::InvalidHeader(
             "a recipient and 16-byte file key are required",
         ));
+    }
+    if stanzas.len() > MAX_RECIPIENT_STANZAS {
+        return Err(AgeError::LimitExceeded("too many recipient stanzas"));
     }
     let mut prefix = Vec::new();
     prefix.extend_from_slice(VERSION_LINE);

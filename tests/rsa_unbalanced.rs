@@ -1,5 +1,7 @@
 //! Public API coverage for intentionally unbalanced, non-secret RSA fixtures.
 
+#![allow(deprecated)]
+
 use neotales_age::{AgeFile, AgeIdentity, AgeRecipient};
 use zeroize::Zeroizing;
 

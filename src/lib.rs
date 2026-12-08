@@ -43,7 +43,8 @@ mod tests;
 pub use codec::{AgeArmor, maximum_armored_characters};
 pub use error::{AgeError, AgeException, Error, Result};
 pub use file::{
-    AgeFile, decrypt, decrypt_armored, decrypt_armored_with_options, encrypt, encrypt_armored,
+    AgeFile, HeaderInspection, PostQuantumStatus, decrypt, decrypt_armored,
+    decrypt_armored_with_options, encrypt, encrypt_armored,
 };
 
 /// Encrypts bytes using dynamic recipient implementations such as plugins.
@@ -74,7 +75,7 @@ pub fn decrypt_with_identities(
 pub use header::Stanza;
 pub use identity::AgeIdentity;
 pub use options::AgeReadOptions;
-pub use parse::{parse_identities, parse_recipients};
+pub use parse::{parse_identities, parse_post_quantum_recipients, parse_recipients};
 // The callback aliases are re-exported rather than narrowed. Each one is the
 // declared type of a `pub` field on [`ClientUi`] or a `pub fn` parameter on
 // [`Plugin`], both of which are exported below. A caller that constructs a
@@ -110,8 +111,8 @@ use crate::crypto::{random_array, x25519_base};
 
 /// A generated native age key pair in its two Bech32 encodings.
 ///
-/// [`AgeKey::generate`] creates an X25519 key. [`AgeKey::generate_hybrid`]
-/// creates a post-quantum ML-KEM-768 + X25519 key.
+/// [`AgeKey::generate`] and [`AgeKey::generate_hybrid`] create a post-quantum
+/// ML-KEM-768 + X25519 key pair (`age1pq1...` / `AGE-SECRET-KEY-PQ-1...`).
 #[derive(Clone, Eq, PartialEq)]
 pub struct AgeKey {
     /// The native age Bech32 public key.
@@ -131,13 +132,26 @@ impl std::fmt::Debug for AgeKey {
 }
 
 impl AgeKey {
-    /// Generates a fresh X25519 key pair.
+    /// Generates a fresh post-quantum ML-KEM-768 + X25519 key pair.
     ///
     /// # Errors
     ///
     /// Returns [`AgeError::Random`] when operating-system entropy is
     /// unavailable, or [`AgeError`] if Bech32 encoding fails.
     pub fn generate() -> Result<Self> {
+        Self::generate_hybrid()
+    }
+
+    /// Generates a fresh legacy X25519 key pair (`age1...` / `AGE-SECRET-KEY-1...`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgeError::Random`] when operating-system entropy is
+    /// unavailable, or [`AgeError`] if Bech32 encoding fails.
+    #[deprecated(
+        note = "X25519 keys are not post-quantum; use AgeKey::generate() or AgeKey::generate_hybrid()"
+    )]
+    pub fn generate_x25519() -> Result<Self> {
         let secret = Zeroizing::new(random_array::<32>()?);
         let public = Zeroizing::new(x25519_base(&secret));
         let public_key = bech32::encode("age", &public[..])?;
@@ -222,11 +236,14 @@ impl AgeKey {
     }
 }
 
-/// Generates a native age X25519 identity.
+/// Generates a legacy native age X25519 identity.
 ///
 /// # Errors
 ///
 /// Returns [`AgeError::Random`] when operating-system entropy is unavailable.
+#[deprecated(
+    note = "X25519 keys are not post-quantum; use generate_hybrid_identity() or generate_pq_identity()"
+)]
 pub fn generate_x25519_identity() -> Result<AgeIdentity> {
     let secret = Zeroizing::new(random_array::<32>()?);
     Ok(AgeIdentity::from_x25519_bytes(*secret))

@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -164,12 +166,22 @@ fn native_key_hrp_case_is_significant() {
 
 #[test]
 fn matching_but_malformed_stanzas_are_fatal() {
-    let key = AgeKey::generate().expect("key");
-    let identity = AgeIdentity::from_private_key(&key.private_key).expect("identity");
+    let classic_key = AgeKey::generate_x25519().expect("key");
+    let classic_identity =
+        AgeIdentity::from_private_key(&classic_key.private_key).expect("classic identity");
     let stanza = Stanza::new("X25519", ["AA", "extra"], [0u8; 32]);
-    assert!(identity.file_key_from_stanzas(&[stanza]).is_err());
+    assert!(classic_identity.file_key_from_stanzas(&[stanza]).is_err());
     let low_order = Stanza::new("X25519", [crate::codec::encode_raw(&[0u8; 32])], [0u8; 32]);
-    assert!(identity.file_key_from_stanzas(&[low_order]).is_err());
+    assert!(
+        classic_identity
+            .file_key_from_stanzas(&[low_order])
+            .is_err()
+    );
+
+    let pq_key = AgeKey::generate().expect("pq key");
+    let pq_identity = AgeIdentity::from_private_key(&pq_key.private_key).expect("pq identity");
+    let pq_stanza = Stanza::new("mlkem768x25519", ["AA", "extra"], [0u8; 32]);
+    assert!(pq_identity.file_key_from_stanzas(&[pq_stanza]).is_err());
 }
 
 #[test]

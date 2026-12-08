@@ -52,6 +52,29 @@ pub fn parse_identities(input: &str) -> Result<Vec<AgeIdentity>> {
 /// Returns an error for an oversized input or line, a malformed recipient, or
 /// an input containing no recipients.
 pub fn parse_recipients(input: &str) -> Result<Vec<AgeRecipient>> {
+    parse_recipients_with(input, |line| AgeRecipient::from_public_key(line))
+}
+
+/// Parses newline-delimited post-quantum native or tagged age recipients
+/// (`age1pq1...` or `age1tagpq1...`).
+///
+/// Empty lines and lines beginning with `#` are ignored. Recipient errors
+/// deliberately do not include line contents.
+///
+/// # Errors
+///
+/// Returns an error for an oversized input or line, a malformed or
+/// non-post-quantum recipient, or an input containing no recipients.
+pub fn parse_post_quantum_recipients(input: &str) -> Result<Vec<AgeRecipient>> {
+    parse_recipients_with(input, |line| {
+        AgeRecipient::from_post_quantum_public_key(line)
+    })
+}
+
+fn parse_recipients_with(
+    input: &str,
+    mut parser: impl FnMut(&str) -> Result<AgeRecipient>,
+) -> Result<Vec<AgeRecipient>> {
     check_input_limits(input)?;
     let mut recipients = Vec::new();
     for (index, raw_line) in input.split_terminator('\n').enumerate() {
@@ -61,8 +84,8 @@ pub fn parse_recipients(input: &str) -> Result<Vec<AgeRecipient>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let recipient = AgeRecipient::from_public_key(line)
-            .map_err(|_| AgeError::MalformedRecipientLine { line: line_number })?;
+        let recipient =
+            parser(line).map_err(|_| AgeError::MalformedRecipientLine { line: line_number })?;
         recipients.push(recipient);
     }
     if recipients.is_empty() {

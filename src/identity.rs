@@ -336,6 +336,7 @@ impl AgeIdentity {
     where
         F: Fn() -> Result<Zeroizing<Vec<u8>>> + Send + Sync + 'static,
     {
+        #[allow(deprecated)]
         let recipient = AgeRecipient::from_ssh_public_key(public_key_line)?;
         ssh::validate_encrypted_private_key(pem.as_ref().as_bytes())?;
         Ok(Self::EncryptedSsh {
@@ -431,10 +432,11 @@ impl AgeIdentity {
         matches!(self, Self::Hybrid { .. })
     }
 
-    /// Returns whether this is a post-quantum hybrid identity.
+    /// Returns whether this identity uses post-quantum-safe cryptography
+    /// (`mlkem768x25519` or `scrypt`).
     #[must_use]
     pub fn is_post_quantum(&self) -> bool {
-        self.is_hybrid()
+        self.is_hybrid() || matches!(self, Self::Scrypt { .. })
     }
 
     /// Returns the age identity type name.
@@ -484,6 +486,7 @@ impl AgeIdentity {
     /// Returns [`AgeError::Unsupported`] for passphrase identities.
     pub fn recipient(&self) -> Result<AgeRecipient> {
         match self {
+            #[allow(deprecated)]
             Self::X25519 { public_key, .. } => Ok(AgeRecipient::from_x25519_bytes(*public_key)),
             Self::InjectedFileKey(_) => Err(AgeError::Unsupported(
                 "an injected file key does not expose a recipient",

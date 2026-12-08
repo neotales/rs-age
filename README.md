@@ -15,8 +15,9 @@ cargo add neotales-age
 
 ## What you can do 🔐
 
-**Encrypt to a public key.** A recipient writes. The matching identity reads.
-The two halves are separate values, so the public half can be handed out on its own.
+**Encrypt to a public key.** `AgeKey::generate()` creates a post-quantum
+ML-KEM-768 + X25519 key pair (`age1pq1...` / `AGE-SECRET-KEY-PQ-1...`). A
+recipient writes and the matching identity reads.
 
 ```rust
 use neotales_age::{AgeFile, AgeIdentity, AgeKey, AgeRecipient};

@@ -13,7 +13,7 @@
 // has no public API to document, so the lint firing here is noise rather than a
 // finding. Scoped to this file, so an undocumented public item in the crate is
 // still reported.
-#![allow(missing_docs)]
+#![allow(missing_docs, deprecated)]
 
 use neotales_age::{AgeFile, AgeIdentity, AgeRecipient, SshRsaKey};
 
