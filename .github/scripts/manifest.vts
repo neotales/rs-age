@@ -1,0 +1,29 @@
+import { readTextFile } from "vael:fs";
+import { parseToml, type TomlTable } from "./toml.vts";
+
+function isPlainObject(value: unknown): value is TomlTable {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Reads `[package].version` from `Cargo.toml` and returns it, or `null` if invalid.
+ */
+export function readPackageVersion(manifestPath = "Cargo.toml"): string | null {
+  const manifest = parseToml(readTextFile(manifestPath));
+  const pkg = manifest.package;
+  if (!isPlainObject(pkg)) {
+    console.error("Cargo.toml has no [package] table");
+    return null;
+  }
+
+  const version = pkg.version;
+  if (typeof version !== "string") {
+    console.error(
+      "Cargo.toml [package] version is not a literal string. " +
+        "This template expects a single crate, not an inherited workspace version.",
+    );
+    return null;
+  }
+
+  return version;
+}

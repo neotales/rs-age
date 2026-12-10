@@ -5,6 +5,17 @@ All notable changes to `neotales-age` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.0-alpha.7] - 2026-12-10
+
+### Security
+
+- Updated `Cargo.lock` dependencies (`ecdsa 0.17.1`, `p521 0.14.1`, `serde`/`serde_core`/`serde_derive 1.0.230`, `neotales-x509 0.0.0-alpha.7`), clearing `RUSTSEC-2026-0662` and yanked crate advisories.
+
+### Changed
+
+- Updated `neotales-x509` dependency from `0.0.0-alpha.6` to `0.0.0-alpha.7`.
+- Replaced Python helpers in `.github/` workflows with VaelJS (`vjs`) scripts and `.github/actions/setup-vjs`.
+
 ## [0.0.0-alpha.5] - 2026-12-08
 
 ### Security

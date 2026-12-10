@@ -1,0 +1,26 @@
+import process from "node:process";
+import { readPackageVersion } from "./manifest.vts";
+
+function main(): number {
+  const tag = process.env.TAG;
+  if (!tag) {
+    console.error("::error::TAG environment variable is required");
+    return 1;
+  }
+
+  const version = readPackageVersion();
+  if (!version) {
+    return 1;
+  }
+
+  const expected = `v${version}`;
+  console.log(`tag: ${tag}`);
+  console.log(`Cargo.toml version: ${version}`);
+  if (tag !== expected) {
+    console.error(`::error::tag ${tag} does not match ${expected} from Cargo.toml`);
+    return 1;
+  }
+  return 0;
+}
+
+process.exitCode = main();

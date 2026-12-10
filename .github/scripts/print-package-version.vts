@@ -1,0 +1,14 @@
+import process from "node:process";
+import { readPackageVersion } from "./manifest.vts";
+
+function main(): number {
+  const version = readPackageVersion();
+  if (!version) {
+    return 1;
+  }
+
+  console.log(version);
+  return 0;
+}
+
+process.exitCode = main();
