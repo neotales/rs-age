@@ -930,11 +930,13 @@ struct CachedChunk {
 /// plaintext ranges; each requested chunk is authenticated before its bytes
 /// are copied to the caller's buffer.
 ///
-/// The first failure to read or authenticate a chunk wraps a typed
-/// [`AgeError`] in [`io::Error`]; downcast it via [`io::Error::get_ref`].
-/// Subsequent reads reconstruct an `io::Error` from the stored
-/// [`io::ErrorKind`], without the original cause. Range errors do not
-/// put the reader into this failed state.
+/// Source and authentication errors wrap a typed [`AgeError`] in
+/// [`io::Error`]; downcast it via [`io::Error::get_ref`]. Terminal chunk
+/// failures latch: subsequent reads reconstruct an `io::Error` from the
+/// stored [`io::ErrorKind`], without the original cause. Range errors and
+/// recoverable source errors ([`io::ErrorKind::Interrupted`],
+/// [`io::ErrorKind::WouldBlock`], and [`io::ErrorKind::TimedOut`]) do not
+/// put the reader into the failed state and may be retried.
 ///
 /// [`Debug`](std::fmt::Debug) is hand-written and prints the sizes and chunk
 /// count, which is what identifies a failing random-access read. `cache` holds
@@ -1294,7 +1296,9 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
             let chunk_index = current / CHUNK_SIZE_U64;
             let plaintext_chunk_offset = current % CHUNK_SIZE_U64;
             if let Err(error) = self.load_chunk(chunk_index) {
-                self.failure = Some(error.kind());
+                if !is_recoverable_random_access_error(&error) {
+                    self.failure = Some(error.kind());
+                }
                 return Err(error);
             }
             let plaintext = &self.cache.data;
@@ -1848,6 +1852,17 @@ fn read_full_at<R: ReaderAt>(source: &mut R, buffer: &mut [u8], offset: u64) -> 
         return Err(AgeError::Truncated);
     }
     Err(AgeError::InvalidFormat("reader returned too much data"))
+}
+
+fn is_recoverable_random_access_error(error: &io::Error) -> bool {
+    matches!(
+        error.get_ref().and_then(|cause| cause.downcast_ref::<AgeError>()),
+        Some(AgeError::Io(source_error))
+            if matches!(
+                source_error.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            )
+    )
 }
 
 fn encrypted_chunk_count(encrypted_size: u64) -> Result<u64> {

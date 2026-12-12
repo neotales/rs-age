@@ -186,6 +186,81 @@ fn random_access_preserves_the_typed_chunk_failure_only_once() {
 }
 
 #[test]
+fn random_access_retries_transient_source_errors_without_latching() {
+    struct Source {
+        ciphertext: Cursor<Vec<u8>>,
+        fail_once: Option<io::ErrorKind>,
+        reads: usize,
+    }
+    impl ReaderAt for Source {
+        fn read_at(&mut self, output: &mut [u8], offset: u64) -> io::Result<usize> {
+            self.reads += 1;
+            if let Some(kind) = self.fail_once.take() {
+                return Err(kind.into());
+            }
+            self.ciphertext.read_at(output, offset)
+        }
+    }
+
+    let identity = AgeIdentity::from_x25519_bytes([0x51; 32]);
+    let mut plaintext = vec![0x51; CHUNK];
+    plaintext.push(0x52);
+    let ciphertext =
+        AgeFile::encrypt(&plaintext, &[identity.recipient().expect("recipient")]).expect("encrypt");
+
+    for kind in [
+        io::ErrorKind::Interrupted,
+        io::ErrorKind::WouldBlock,
+        io::ErrorKind::TimedOut,
+    ] {
+        let source = Source {
+            ciphertext: Cursor::new(ciphertext.clone()),
+            fail_once: None,
+            reads: 0,
+        };
+        let mut reader =
+            AgeDecryptReaderAt::new(source, ciphertext.len(), std::slice::from_ref(&identity))
+                .expect("final chunk");
+        reader.source_mut().fail_once = Some(kind);
+
+        let mut first = vec![0; CHUNK];
+        let error = reader.read_at(&mut first, 0).unwrap_err();
+        assert_eq!(error.kind(), kind);
+        assert!(matches!(
+            error.downcast::<AgeError>(),
+            Ok(AgeError::Io(source_error)) if source_error.kind() == kind
+        ));
+
+        let reads = reader.source().reads;
+        let mut final_byte = [0];
+        assert_eq!(
+            reader
+                .read_at(&mut final_byte, CHUNK)
+                .expect("cached chunk"),
+            1
+        );
+        assert_eq!(final_byte, plaintext[CHUNK..]);
+        assert_eq!(reader.source().reads, reads);
+
+        assert_eq!(reader.read_at(&mut first, 0).expect("retry"), CHUNK);
+        assert_eq!(first, plaintext[..CHUNK]);
+
+        *reader.source_mut().ciphertext.get_mut().last_mut().unwrap() ^= 1;
+        let terminal = reader.read_at(&mut final_byte, CHUNK).unwrap_err();
+        assert_eq!(terminal.kind(), io::ErrorKind::InvalidData);
+        assert!(matches!(
+            terminal.downcast::<AgeError>(),
+            Ok(AgeError::AuthenticationFailed)
+        ));
+        let reads = reader.source().reads;
+        let repeated = reader.read_at(&mut first, 0).unwrap_err();
+        assert_eq!(repeated.kind(), io::ErrorKind::InvalidData);
+        assert!(repeated.downcast::<AgeError>().is_err());
+        assert_eq!(reader.source().reads, reads);
+    }
+}
+
+#[test]
 fn writer_requires_finish_and_will_not_retry_a_failed_write() {
     #[derive(Default)]
     struct Sink {
