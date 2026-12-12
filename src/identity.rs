@@ -41,6 +41,7 @@ use crate::{
 /// rather than a fingerprint of a secret.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum AgeIdentity {
     /// A native age X25519 identity.
     X25519 {
@@ -779,8 +780,6 @@ fn unwrap_encrypted_ssh(
     let parsed = ssh::parse_private_key_with_passphrase(pem_guard.as_slice(), &passphrase);
     drop(passphrase);
     let parsed = parsed?;
-    let old_pem = std::mem::replace(&mut *pem_guard, Zeroizing::new(Vec::new()));
-    drop(old_pem);
     let identity = AgeIdentity::from_openssh_private_key(parsed)?;
     if !identity.matches_ssh_wire_key(wire_key) {
         return Err(AgeError::InvalidKey(
@@ -788,6 +787,7 @@ fn unwrap_encrypted_ssh(
         ));
     }
 
+    pem_guard.zeroize();
     *cache = Some(Box::new(identity));
     let identity = cache
         .as_deref()

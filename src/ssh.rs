@@ -448,27 +448,12 @@ fn parse_openssh_rsa(reader: &mut SshReader<'_>, public_blob: &[u8]) -> Result<O
     let prime_one = Zeroizing::new(reader.read_mpint()?);
     let prime_two = Zeroizing::new(reader.read_mpint()?);
     let _comment = reader.read_string()?;
-    validate_ssh_rsa_components(
+    let private_key = import_rsa_components(
         &modulus,
         &exponent,
-        Some((prime_one.as_slice(), prime_two.as_slice())),
+        &private_exponent,
+        [&prime_one, &prime_two],
     )?;
-    // The private-component constructor uses the explicit SSH limits above,
-    // rather than the dependency's default public-key maximum, before it performs
-    // CRT precomputation.
-    // Imported SSH keys select modulus-width prime storage unconditionally:
-    // this preserves unbalanced factors without inspecting their secret widths.
-    let private_key = RsaPrivateKey::from_components_with_wide_primes(
-        rsa_uint_from_be(&modulus)?,
-        rsa_uint_from_be(&exponent)?,
-        rsa_uint_from_be(private_exponent.as_slice())?,
-        vec![
-            rsa_uint_from_be(prime_one.as_slice())?,
-            rsa_uint_from_be(prime_two.as_slice())?,
-        ],
-    )
-    .map_err(|_| AgeError::InvalidKey("invalid OpenSSH RSA private key"))?;
-    validate_ssh_rsa_private_key(&private_key)?;
     let expected_wire = build_rsa_wire(
         rsa_to_be(private_key.n().as_ref()).as_slice(),
         rsa_to_be(private_key.e()).as_slice(),
@@ -876,14 +861,41 @@ fn rsa_private_key_from_pkcs1_der(der: &[u8]) -> Result<RsaPrivateKey> {
     if components.version() != rsa::pkcs1::Version::TwoPrime {
         return Err(AgeError::InvalidKey("invalid RSA private key"));
     }
-    RsaPrivateKey::from_components_with_wide_primes(
-        rsa_uint_from_be(components.modulus.as_uint_ref().as_bytes())?,
-        rsa_uint_from_be(components.public_exponent.as_uint_ref().as_bytes())?,
-        rsa_uint_from_be(components.private_exponent.as_uint_ref().as_bytes())?,
-        vec![
-            rsa_uint_from_be(components.prime1.as_uint_ref().as_bytes())?,
-            rsa_uint_from_be(components.prime2.as_uint_ref().as_bytes())?,
+    import_rsa_components(
+        components.modulus.as_uint_ref().as_bytes(),
+        components.public_exponent.as_uint_ref().as_bytes(),
+        components.private_exponent.as_uint_ref().as_bytes(),
+        [
+            components.prime1.as_uint_ref().as_bytes(),
+            components.prime2.as_uint_ref().as_bytes(),
         ],
+    )
+}
+
+fn import_rsa_components(
+    modulus: &[u8],
+    exponent: &[u8],
+    private_exponent: &[u8],
+    [p, q]: [&[u8]; 2],
+) -> Result<RsaPrivateKey> {
+    validate_ssh_rsa_components(modulus, exponent, Some((p, q)))?;
+    // Choose an import policy once, from the encoded key's factor sizes.
+    // Ordinary keys use half-modulus CRT; wide-factor compatibility is slower
+    // and intentionally does not conceal that an imported key is unbalanced.
+    let half_width = ssh_mpint_bit_len(modulus).div_ceil(2);
+    let constructor = if [p, q]
+        .into_iter()
+        .any(|prime| ssh_mpint_bit_len(prime) > half_width)
+    {
+        RsaPrivateKey::from_components_with_wide_primes
+    } else {
+        RsaPrivateKey::from_components
+    };
+    constructor(
+        rsa_uint_from_be(modulus)?,
+        rsa_uint_from_be(exponent)?,
+        rsa_uint_from_be(private_exponent)?,
+        vec![rsa_uint_from_be(p)?, rsa_uint_from_be(q)?],
     )
     .map_err(|_| AgeError::InvalidKey("invalid RSA private key"))
 }
@@ -908,7 +920,7 @@ fn passphrase_missing_error(public_blob: &[u8]) -> Result<AgeError> {
     Ok(AgeError::PassphraseMissing { public_key })
 }
 
-fn public_key_line(public_blob: &[u8]) -> Result<String> {
+pub(crate) fn public_key_line(public_blob: &[u8]) -> Result<String> {
     let mut reader = SshReader::new(public_blob);
     let kind = reader.read_string()?;
     let kind_name = match kind.as_slice() {
@@ -1050,6 +1062,15 @@ fn validate_ssh_rsa_key(key: &RsaPublicKey) -> Result<()> {
     validate_ssh_rsa_components(&modulus, &exponent, None)
 }
 
+pub(crate) fn validate_ssh_rsa_modulus(bits: usize) -> Result<()> {
+    if !(SSH_RSA_MIN_MODULUS_BITS..=SSH_RSA_MAX_MODULUS_BITS).contains(&bits) {
+        return Err(AgeError::InvalidKey(
+            "SSH RSA modulus must contain between 2048 and 16384 bits",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_ssh_rsa_components(
     modulus: &[u8],
     exponent: &[u8],
@@ -1060,12 +1081,7 @@ fn validate_ssh_rsa_components(
             "RSA public-key components are missing",
         ));
     }
-    let modulus_bits = ssh_mpint_bit_len(modulus);
-    if !(SSH_RSA_MIN_MODULUS_BITS..=SSH_RSA_MAX_MODULUS_BITS).contains(&modulus_bits) {
-        return Err(AgeError::InvalidKey(
-            "SSH RSA modulus must contain between 2048 and 16384 bits",
-        ));
-    }
+    validate_ssh_rsa_modulus(ssh_mpint_bit_len(modulus))?;
     let exponent_bits = ssh_mpint_bit_len(exponent);
     if exponent_bits > SSH_RSA_MAX_EXPONENT_BITS {
         return Err(AgeError::InvalidKey("invalid SSH RSA public exponent"));

@@ -7,18 +7,15 @@
 //! an encrypted [`ReaderAt`] source and authenticates the final chunk
 //! before it is returned to the caller.
 //!
-//! These APIs operate on binary age files. ASCII armor remains available
-//! through [`crate::AgeArmor`] and the higher-level file helpers.
+//! These APIs operate on binary age files. To decode armored input
+//! incrementally, compose [`crate::AgeArmorReader`] with [`AgeDecryptReader`].
 
-use std::{
-    io::{self, Read, Seek, SeekFrom, Write},
-    sync::Mutex,
-};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 
 use {
     chacha20poly1305::{
         ChaCha20Poly1305, Nonce,
-        aead::{Aead, KeyInit},
+        aead::{AeadInOut, KeyInit},
     },
     zeroize::Zeroizing,
 };
@@ -28,6 +25,7 @@ use crate::{
     codec::{STREAM_CHUNK_SIZE, STREAM_NONCE_SIZE, STREAM_TAG_LENGTH},
     crypto::{hkdf_sha256, random_array},
     error::AgeError,
+    file::{reject_mixed_scrypt, validate_recipients},
     header::{ParsedHeader, build_header, parse_header, verify_header_mac},
 };
 
@@ -48,8 +46,7 @@ const PAYLOAD_NONCE_LENGTH_U64: u64 = PAYLOAD_NONCE_LENGTH as u64;
 /// [`std::fs::File`] and [`std::io::Cursor`]. As with the conventional
 /// `ReadAt` operation, the source's current seek position is ignored. The
 /// implementation seeks before each request, so callers that share a source
-/// between threads must provide their own synchronization; the decrypted
-/// chunk cache is synchronized independently. A request leaves the source's
+/// between threads must provide their own synchronization. A request leaves the source's
 /// seek position at the end of the requested range.
 pub trait ReaderAt {
     /// Reads exactly `buffer.len()` bytes at `offset`, or returns an error if
@@ -178,7 +175,7 @@ pub struct AgeEncryptWriter<W: Write> {
     counter: u64,
     buffer: Vec<u8>,
     finished: bool,
-    failure: Option<io::Error>,
+    failure: Option<io::ErrorKind>,
 }
 
 impl<W: Write> std::fmt::Debug for AgeEncryptWriter<W> {
@@ -254,7 +251,7 @@ impl<W: Write> AgeEncryptWriter<W> {
             output: Some(output),
             cipher,
             counter: 0,
-            buffer: Vec::with_capacity(CHUNK_SIZE),
+            buffer: Vec::with_capacity(ENCRYPTED_CHUNK_SIZE),
             finished: false,
             failure: None,
         }
@@ -273,11 +270,11 @@ impl<W: Write> AgeEncryptWriter<W> {
         if self.finished {
             return Ok(());
         }
-        if let Some(error) = self.failure.as_ref() {
-            return Err(AgeError::Io(clone_io_error(error)));
+        if let Some(kind) = self.failure {
+            return Err(failed_stream(kind).into());
         }
         if let Err(error) = self.flush_chunk(true) {
-            self.failure = Some(age_error_as_io(&error));
+            self.failure = Some(age_error_kind(&error));
             return Err(error);
         }
         self.finished = true;
@@ -355,12 +352,12 @@ impl<W: Write> AgeEncryptWriter<W> {
             .counter
             .checked_add(1)
             .ok_or(AgeError::Crypto("payload counter overflow"))?;
-        let ciphertext = encrypt_chunk(&self.cipher, self.counter, is_final, &self.buffer)?;
+        encrypt_chunk(&self.cipher, self.counter, is_final, &mut self.buffer)?;
         if let Err(error) = self
             .output
             .as_mut()
             .expect("age encryption output is present")
-            .write_all(&ciphertext)
+            .write_all(&self.buffer)
         {
             self.buffer.fill(0);
             self.buffer.clear();
@@ -375,7 +372,7 @@ impl<W: Write> AgeEncryptWriter<W> {
     }
 
     fn failed_io_error(&self) -> Option<io::Error> {
-        self.failure.as_ref().map(clone_io_error)
+        self.failure.map(failed_stream)
     }
 }
 
@@ -397,8 +394,8 @@ impl<W: Write> Write for AgeEncryptWriter<W> {
             if self.buffer.len() == CHUNK_SIZE
                 && let Err(error) = self.flush_chunk(false)
             {
-                let io_error = age_error_as_io(&error);
-                self.failure = Some(clone_io_error(&io_error));
+                let io_error = age_error_into_io(error);
+                self.failure = Some(io_error.kind());
                 return Err(io_error);
             }
             let available = CHUNK_SIZE.saturating_sub(self.buffer.len());
@@ -413,8 +410,8 @@ impl<W: Write> Write for AgeEncryptWriter<W> {
                 && offset < bytes.len()
                 && let Err(error) = self.flush_chunk(false)
             {
-                let io_error = age_error_as_io(&error);
-                self.failure = Some(clone_io_error(&io_error));
+                let io_error = age_error_into_io(error);
+                self.failure = Some(io_error.kind());
                 return Err(io_error);
             }
         }
@@ -429,10 +426,8 @@ impl<W: Write> Write for AgeEncryptWriter<W> {
             .as_mut()
             .expect("age encryption output is present")
             .flush()
-            .map_err(|error| {
-                let io_error = io::Error::new(error.kind(), error.to_string());
-                self.failure = Some(clone_io_error(&io_error));
-                io_error
+            .inspect_err(|error| {
+                self.failure = Some(error.kind());
             })
     }
 }
@@ -458,12 +453,12 @@ pub struct AgeEncryptReader<R> {
     prefix: Vec<u8>,
     prefix_offset: usize,
     cipher: ChaCha20Poly1305,
-    encrypted: Vec<u8>,
+    encrypted: Zeroizing<Vec<u8>>,
     encrypted_offset: usize,
     pending: Option<u8>,
     counter: u64,
     done: bool,
-    failure: Option<AgeError>,
+    failure: Option<io::ErrorKind>,
 }
 
 impl<R> std::fmt::Debug for AgeEncryptReader<R> {
@@ -537,7 +532,7 @@ impl<R: Read> AgeEncryptReader<R> {
             prefix,
             prefix_offset: 0,
             cipher,
-            encrypted: Vec::with_capacity(ENCRYPTED_CHUNK_SIZE),
+            encrypted: Zeroizing::new(Vec::with_capacity(ENCRYPTED_CHUNK_SIZE)),
             encrypted_offset: 0,
             pending: None,
             counter: 0,
@@ -564,17 +559,14 @@ impl<R: Read> AgeEncryptReader<R> {
     }
 
     fn fill_next_chunk(&mut self) -> Result<()> {
-        let mut plaintext = Zeroizing::new(vec![0u8; CHUNK_SIZE]);
+        self.encrypted.resize(CHUNK_SIZE, 0);
         let read = if let Some(first) = self.pending.take() {
-            plaintext[0] = first;
+            self.encrypted[0] = first;
             1usize
-                .checked_add(read_at_most(
-                    &mut self.input,
-                    &mut plaintext.as_mut_slice()[1..],
-                )?)
+                .checked_add(read_at_most(&mut self.input, &mut self.encrypted[1..])?)
                 .ok_or(AgeError::LimitExceeded("input is too large"))?
         } else {
-            read_at_most(&mut self.input, &mut plaintext)?
+            read_at_most(&mut self.input, &mut self.encrypted)?
         };
         let is_final = if read < CHUNK_SIZE {
             true
@@ -587,12 +579,8 @@ impl<R: Read> AgeEncryptReader<R> {
                 None => true,
             }
         };
-        let plaintext = plaintext
-            .get(..read)
-            .ok_or(AgeError::InvalidFormat("payload chunk is out of range"))?;
-        let ciphertext = encrypt_chunk(&self.cipher, self.counter, is_final, plaintext)?;
-        self.encrypted.clear();
-        self.encrypted.extend_from_slice(&ciphertext);
+        self.encrypted.truncate(read);
+        encrypt_chunk(&self.cipher, self.counter, is_final, &mut self.encrypted)?;
         self.encrypted_offset = 0;
         if is_final {
             self.done = true;
@@ -609,8 +597,8 @@ impl<R: Read> AgeEncryptReader<R> {
         if output.is_empty() {
             return Ok(0);
         }
-        if let Some(error) = self.failure.as_ref() {
-            return Err(age_error_as_io(error));
+        if let Some(kind) = self.failure {
+            return Err(failed_stream(kind));
         }
         if self.prefix_offset < self.prefix.len() {
             let count = (self.prefix.len() - self.prefix_offset).min(output.len());
@@ -627,10 +615,9 @@ impl<R: Read> AgeEncryptReader<R> {
                 return Ok(0);
             }
             if let Err(error) = self.fill_next_chunk() {
-                self.failure = Some(error);
-                return Err(age_error_as_io(
-                    self.failure.as_ref().expect("stored failure"),
-                ));
+                let error = age_error_into_io(error);
+                self.failure = Some(error.kind());
+                return Err(error);
             }
         }
         if self.encrypted_offset >= self.encrypted.len() {
@@ -660,33 +647,39 @@ impl<R: Read> Read for AgeEncryptReader<R> {
 
 /// A streaming age decryptor that implements [`Read`].
 ///
-/// Construction parses and authenticates the age header and payload nonce. A
-/// payload chunk is authenticated in full before any of its plaintext is
-/// returned. A full-sized final chunk is accepted, and bytes after it are
-/// rejected just as they are by [`crate::AgeFile::decrypt_reader`].
+/// Construction authenticates the header and reads the payload nonce. Each
+/// payload chunk is authenticated before any of its plaintext is returned.
+/// Read through EOF to verify the complete file: a trailing-data error can
+/// follow even an authenticated final chunk. Use [`AgeFile::decrypt`] if no
+/// plaintext may be observed on failure.
 ///
-/// [`Debug`](std::fmt::Debug) is hand-written, and this is the one type in the
-/// crate where a derive would have leaked. `pending` is a
-/// `Zeroizing<Vec<u8>>` holding an already-authenticated plaintext chunk, and
-/// `zeroize` derives `Debug` for `Zeroizing` by printing the wrapped value. A
-/// derived implementation would therefore have put decrypted plaintext into any
-/// log line or test failure that touched this value, which is the opposite of
-/// what the `Zeroizing` wrapper is there to guarantee. The implementation
-/// below prints the progress counters and the number of plaintext bytes waiting
-/// to be handed out, and nothing else. It also does not require `R: Debug`, so
-/// a caller is not asked to implement `Debug` on their own reader type to be
-/// able to log this value.
+/// ```
+/// use std::io::Read;
+/// use neotales_age::{AgeDecryptReader, AgeFile, AgeIdentity};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let identity = AgeIdentity::generate_hybrid()?;
+/// let ciphertext = AgeFile::encrypt(b"message", &[identity.recipient()?])?;
+/// let mut reader = AgeDecryptReader::new(ciphertext.as_slice(), &[identity])?;
+/// let mut plaintext = Vec::new();
+/// reader.read_to_end(&mut plaintext)?; // Propagate errors through EOF.
+/// assert_eq!(plaintext, b"message");
+/// # Ok(())
+/// # }
+/// ```
+///
+/// [`Debug`](std::fmt::Debug) reports progress, not plaintext or key material.
 pub struct AgeDecryptReader<R> {
-    input: R,
+    input: BufReader<R>,
     cipher: ChaCha20Poly1305,
-    encrypted: Zeroizing<Vec<u8>>,
-    pending: Zeroizing<Vec<u8>>,
-    pending_offset: usize,
+    chunk: Zeroizing<Vec<u8>>,
+    pending: std::ops::Range<usize>,
     counter: u64,
     total: usize,
     options: AgeReadOptions,
     done: bool,
-    failure: Option<AgeError>,
+    trailer_error: Option<AgeError>,
+    failure: Option<io::ErrorKind>,
 }
 
 impl<R> std::fmt::Debug for AgeDecryptReader<R> {
@@ -695,10 +688,7 @@ impl<R> std::fmt::Debug for AgeDecryptReader<R> {
             .debug_struct("AgeDecryptReader")
             .field("counter", &self.counter)
             .field("total", &self.total)
-            .field(
-                "pending",
-                &self.pending.len().saturating_sub(self.pending_offset),
-            )
+            .field("pending", &self.pending.len())
             .field("done", &self.done)
             .field("failed", &self.failure.is_some())
             .finish_non_exhaustive()
@@ -724,32 +714,50 @@ impl<R: Read> AgeDecryptReader<R> {
     /// no matching identity, an invalid header MAC, or a truncated payload
     /// nonce.
     pub fn new_with_options(
-        mut input: R,
+        input: R,
         identities: &[AgeIdentity],
         options: AgeReadOptions,
     ) -> Result<Self> {
         let options = options.validate()?;
-        if identities.is_empty() {
-            return Err(AgeError::InvalidKey("at least one identity is required"));
-        }
-        let header = read_stream_header(&mut input, options)?;
+        let mut input = BufReader::with_capacity(4096, input);
+        let (header, _) = read_stream_header(&mut input, options)?;
         let file_key = unwrap_file_key(&header, identities)?;
+        Self::from_buffered_file_key(input, &file_key, options)
+    }
+
+    pub(crate) fn from_file_key(
+        input: R,
+        file_key: &[u8],
+        options: AgeReadOptions,
+    ) -> Result<Self> {
+        Self::from_buffered_file_key(BufReader::with_capacity(4096, input), file_key, options)
+    }
+
+    fn from_buffered_file_key(
+        mut input: BufReader<R>,
+        file_key: &[u8],
+        options: AgeReadOptions,
+    ) -> Result<Self> {
         let mut nonce = Zeroizing::new([0u8; PAYLOAD_NONCE_LENGTH]);
         read_exact(&mut input, nonce.as_mut_slice())?;
-        let payload_key = Zeroizing::new(hkdf_sha256(&file_key[..], &nonce[..], b"payload")?);
+        let payload_key = Zeroizing::new(hkdf_sha256(file_key, &nonce[..], b"payload")?);
         let cipher = cipher_from_key(&payload_key[..])?;
-        Ok(Self {
+        Ok(Self::with_cipher(input, cipher, options))
+    }
+
+    fn with_cipher(input: BufReader<R>, cipher: ChaCha20Poly1305, options: AgeReadOptions) -> Self {
+        Self {
             input,
             cipher,
-            encrypted: Zeroizing::new(vec![0u8; ENCRYPTED_CHUNK_SIZE]),
-            pending: Zeroizing::new(Vec::new()),
-            pending_offset: 0,
+            chunk: Zeroizing::new(vec![0u8; ENCRYPTED_CHUNK_SIZE]),
+            pending: 0..0,
             counter: 0,
             total: 0,
             options,
             done: false,
+            trailer_error: None,
             failure: None,
-        })
+        }
     }
 
     /// Creates a low-level payload decrypting reader from a 32-byte payload
@@ -763,18 +771,11 @@ impl<R: Read> AgeDecryptReader<R> {
     pub fn from_payload_key(input: R, payload_key: &[u8], options: AgeReadOptions) -> Result<Self> {
         let options = options.validate()?;
         let cipher = cipher_from_key(payload_key)?;
-        Ok(Self {
-            input,
+        Ok(Self::with_cipher(
+            BufReader::with_capacity(4096, input),
             cipher,
-            encrypted: Zeroizing::new(vec![0u8; ENCRYPTED_CHUNK_SIZE]),
-            pending: Zeroizing::new(Vec::new()),
-            pending_offset: 0,
-            counter: 0,
-            total: 0,
             options,
-            done: false,
-            failure: None,
-        })
+        ))
     }
 
     /// Creates a low-level payload decrypting reader with default limits.
@@ -800,25 +801,26 @@ impl<R: Read> AgeDecryptReader<R> {
         Self::from_payload_key(input, payload_key, options)
     }
 
-    /// Consumes the decryptor and returns the encrypted source.
+    /// Consumes the decryptor and returns the source, discarding unread buffered bytes.
     #[must_use]
     pub fn into_inner(self) -> R {
-        self.input
+        self.input.into_inner()
     }
 
     /// Returns a shared reference to the encrypted source.
     #[must_use]
     pub fn get_ref(&self) -> &R {
-        &self.input
+        self.input.get_ref()
     }
 
-    /// Returns a mutable reference to the encrypted source.
+    /// Returns a mutable reference to the source. Reading or seeking through
+    /// it bypasses buffered bytes and can invalidate decryption.
     pub fn get_mut(&mut self) -> &mut R {
-        &mut self.input
+        self.input.get_mut()
     }
 
     fn load_next_chunk(&mut self) -> Result<()> {
-        let read = read_at_most(&mut self.input, self.encrypted.as_mut_slice())?;
+        let read = read_at_most(&mut self.input, self.chunk.as_mut_slice())?;
         if read == 0 {
             return Err(AgeError::Truncated);
         }
@@ -831,27 +833,12 @@ impl<R: Read> AgeDecryptReader<R> {
                 "payload contains an empty non-final chunk",
             ));
         }
-        let ciphertext = self
-            .encrypted
-            .get(..read)
-            .ok_or(AgeError::InvalidFormat("payload chunk is out of range"))?;
-        let (decrypted, is_final) = if read < ENCRYPTED_CHUNK_SIZE {
-            (
-                decrypt_chunk(&self.cipher, ciphertext, self.counter, true)?
-                    .ok_or(AgeError::AuthenticationFailed)?,
-                true,
-            )
-        } else if let Some(decrypted) =
-            decrypt_chunk(&self.cipher, ciphertext, self.counter, false)?
-        {
-            (decrypted, false)
-        } else if let Some(decrypted) = decrypt_chunk(&self.cipher, ciphertext, self.counter, true)?
-        {
-            (decrypted, true)
-        } else {
-            return Err(AgeError::AuthenticationFailed);
-        };
-        if decrypted.len() != plaintext_length {
+        let chunk = &mut self.chunk[..read];
+        // ChaCha20-Poly1305 verifies the tag before modifying the ciphertext.
+        // A failed non-final check therefore leaves the buffer ready to retry.
+        let is_final =
+            read < ENCRYPTED_CHUNK_SIZE || !decrypt_chunk(&self.cipher, chunk, self.counter, false);
+        if is_final && !decrypt_chunk(&self.cipher, chunk, self.counter, true) {
             return Err(AgeError::AuthenticationFailed);
         }
         self.total = self
@@ -862,7 +849,7 @@ impl<R: Read> AgeDecryptReader<R> {
             return Err(AgeError::LimitExceeded("payload is too large"));
         }
         if is_final {
-            reject_trailing_data(&mut self.input)?;
+            self.trailer_error = reject_trailing_data(&mut self.input).err();
             self.done = true;
         } else {
             self.counter = self
@@ -870,8 +857,7 @@ impl<R: Read> AgeDecryptReader<R> {
                 .checked_add(1)
                 .ok_or(AgeError::Crypto("payload counter overflow"))?;
         }
-        self.pending = Zeroizing::new(decrypted);
-        self.pending_offset = 0;
+        self.pending = 0..plaintext_length;
         Ok(())
     }
 
@@ -879,35 +865,30 @@ impl<R: Read> AgeDecryptReader<R> {
         if output.is_empty() {
             return Ok(0);
         }
-        if let Some(error) = self.failure.as_ref() {
-            return Err(age_error_as_io(error));
+        if let Some(kind) = self.failure {
+            return Err(failed_stream(kind));
         }
-        if self.pending_offset >= self.pending.len() {
-            if self.done {
-                return Ok(0);
-            }
-            if let Err(error) = self.load_next_chunk() {
-                self.failure = Some(error);
-                return Err(age_error_as_io(
-                    self.failure.as_ref().expect("stored failure"),
-                ));
-            }
+        if self.pending.is_empty()
+            && !self.done
+            && let Err(error) = self.load_next_chunk()
+        {
+            let error = age_error_into_io(error);
+            self.failure = Some(error.kind());
+            return Err(error);
         }
-        if self.pending_offset >= self.pending.len() {
+        if self.pending.is_empty() {
+            if let Some(error) = self.trailer_error.take() {
+                let error = age_error_into_io(error);
+                self.failure = Some(error.kind());
+                return Err(error);
+            }
             return Ok(0);
         }
-        let count = (self.pending.len() - self.pending_offset).min(output.len());
-        let source = self
-            .pending
-            .get(self.pending_offset..self.pending_offset + count)
-            .ok_or_else(|| io::Error::other("age plaintext chunk is out of range"))?;
+        let count = self.pending.len().min(output.len());
+        let source = &mut self.chunk[self.pending.start..self.pending.start + count];
         output[..count].copy_from_slice(source);
-        self.pending_offset += count;
-        if self.pending_offset == self.pending.len() {
-            self.pending.as_mut_slice().fill(0);
-            self.pending.clear();
-            self.pending_offset = 0;
-        }
+        source.fill(0);
+        self.pending.start += count;
         Ok(count)
     }
 }
@@ -921,13 +902,7 @@ impl<R: Read> Read for AgeDecryptReader<R> {
 /// One decrypted STREAM chunk cached by [`AgeDecryptReaderAt`].
 struct CachedChunk {
     index: u64,
-    data: Vec<u8>,
-}
-
-impl Drop for CachedChunk {
-    fn drop(&mut self) {
-        self.data.fill(0);
-    }
+    data: Zeroizing<Vec<u8>>,
 }
 
 /// Random access to the authenticated plaintext of a binary age file.
@@ -940,10 +915,8 @@ impl Drop for CachedChunk {
 ///
 /// [`Debug`](std::fmt::Debug) is hand-written and prints the sizes and chunk
 /// count, which is what identifies a failing random-access read. `cache` holds
-/// an already-decrypted plaintext chunk behind a lock, and a derived
-/// implementation would have printed it; the lock is also not taken here, so
-/// formatting this value cannot block behind or panic on a poisoned one. It
-/// does not require `R: Debug`, so a caller is not asked to implement `Debug`
+/// an already-decrypted plaintext chunk, which a derived implementation would
+/// have printed. It does not require `R: Debug`, so a caller is not asked to implement `Debug`
 /// on their own source type to be able to log this value.
 pub struct AgeDecryptReaderAt<R> {
     source: R,
@@ -953,7 +926,7 @@ pub struct AgeDecryptReaderAt<R> {
     payload_size: u64,
     chunks: u64,
     plaintext_size: u64,
-    cache: Mutex<Option<CachedChunk>>,
+    cache: CachedChunk,
 }
 
 impl<R> std::fmt::Debug for AgeDecryptReaderAt<R> {
@@ -1025,9 +998,6 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
         S: TryInto<u64>,
     {
         let options = options.validate()?;
-        if identities.is_empty() {
-            return Err(AgeError::InvalidKey("at least one identity is required"));
-        }
         let encrypted_size = encrypted_size
             .try_into()
             .map_err(|_| AgeError::InvalidFormat("invalid encrypted size"))?;
@@ -1071,14 +1041,10 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
                 .checked_add(final_offset)
                 .ok_or(AgeError::LimitExceeded("encrypted file is too large"))?,
         )?;
-        let final_plaintext = decrypt_chunk(&cipher, &final_chunk, final_index, true)?
-            .ok_or(AgeError::AuthenticationFailed)?;
-        let expected_final_length = final_size
-            .checked_sub(TAG_LENGTH_U64)
-            .ok_or(AgeError::InvalidFormat("invalid encrypted payload size"))?;
-        if final_plaintext.len() as u64 != expected_final_length {
+        if !decrypt_chunk(&cipher, &mut final_chunk, final_index, true) {
             return Err(AgeError::AuthenticationFailed);
         }
+        final_chunk.truncate(final_size_usize - TAG_LENGTH);
         Ok(Self {
             source,
             cipher,
@@ -1087,10 +1053,10 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
             payload_size,
             chunks,
             plaintext_size,
-            cache: Mutex::new(Some(CachedChunk {
+            cache: CachedChunk {
                 index: final_index,
-                data: final_plaintext,
-            })),
+                data: final_chunk,
+            },
         })
     }
 
@@ -1163,14 +1129,10 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
             .map_err(|_| AgeError::InvalidFormat("encrypted payload chunk is too large"))?;
         let mut final_chunk = Zeroizing::new(vec![0u8; final_size_usize]);
         read_full_at(&mut source, final_chunk.as_mut_slice(), final_offset)?;
-        let final_plaintext = decrypt_chunk(&cipher, &final_chunk, final_index, true)?
-            .ok_or(AgeError::AuthenticationFailed)?;
-        let expected_final_length = final_size
-            .checked_sub(TAG_LENGTH_U64)
-            .ok_or(AgeError::InvalidFormat("invalid encrypted payload size"))?;
-        if final_plaintext.len() as u64 != expected_final_length {
+        if !decrypt_chunk(&cipher, &mut final_chunk, final_index, true) {
             return Err(AgeError::AuthenticationFailed);
         }
+        final_chunk.truncate(final_size_usize - TAG_LENGTH);
         Ok(Self {
             source,
             cipher,
@@ -1179,10 +1141,10 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
             payload_size,
             chunks,
             plaintext_size,
-            cache: Mutex::new(Some(CachedChunk {
+            cache: CachedChunk {
                 index: final_index,
-                data: final_plaintext,
-            })),
+                data: final_chunk,
+            },
         })
     }
 
@@ -1336,15 +1298,9 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
         }
     }
 
-    fn chunk(&mut self, index: u64) -> io::Result<Vec<u8>> {
-        if let Some(cached) = self
-            .cache
-            .lock()
-            .map_err(|_| io::Error::other("age random-access cache lock poisoned"))?
-            .as_ref()
-            .filter(|cached| cached.index == index)
-        {
-            return Ok(cached.data.clone());
+    fn chunk(&mut self, index: u64) -> io::Result<&[u8]> {
+        if self.cache.index == index {
+            return Ok(&self.cache.data);
         }
         let encrypted_offset = index
             .checked_mul(ENCRYPTED_CHUNK_SIZE_U64)
@@ -1364,35 +1320,21 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
                 .checked_add(encrypted_offset)
                 .ok_or_else(|| io::Error::other("age encrypted offset overflow"))?,
         )
-        .map_err(|error| age_error_as_io(&error))?;
-        let plaintext = decrypt_chunk(&self.cipher, &encrypted, index, index + 1 == self.chunks)
-            .map_err(|error| age_error_as_io(&error))?
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "age payload authentication failed",
-                )
-            })?;
-        let expected_length = if index + 1 == self.chunks {
-            encrypted_size - TAG_LENGTH
-        } else {
-            CHUNK_SIZE
-        };
-        if plaintext.len() != expected_length {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "age payload chunk length is invalid",
-            ));
-        }
-        let mut cache = self
-            .cache
-            .lock()
-            .map_err(|_| io::Error::other("age random-access cache lock poisoned"))?;
-        *cache = Some(CachedChunk {
+        .map_err(age_error_into_io)?;
+        if !decrypt_chunk(
+            &self.cipher,
+            &mut encrypted,
             index,
-            data: plaintext.clone(),
-        });
-        Ok(plaintext)
+            index + 1 == self.chunks,
+        ) {
+            return Err(age_error_into_io(AgeError::AuthenticationFailed));
+        }
+        encrypted.truncate(encrypted_size - TAG_LENGTH);
+        self.cache = CachedChunk {
+            index,
+            data: encrypted,
+        };
+        Ok(&self.cache.data)
     }
 }
 
@@ -1648,16 +1590,6 @@ fn encryption_material(recipients: &[AgeRecipient]) -> Result<(Vec<u8>, ChaCha20
     Ok((prefix, cipher))
 }
 
-fn validate_recipients(recipients: &[AgeRecipient]) -> Result<()> {
-    if recipients.is_empty() {
-        return Err(AgeError::InvalidKey("at least one recipient is required"));
-    }
-    if recipients.iter().any(AgeRecipient::is_scrypt) && recipients.len() != 1 {
-        return Err(AgeError::MixedScrypt);
-    }
-    AgeRecipient::validate_labels(recipients)
-}
-
 fn cipher_from_key(key: &[u8]) -> Result<ChaCha20Poly1305> {
     ChaCha20Poly1305::new_from_slice(key)
         .map_err(|_| AgeError::Crypto("ChaCha20-Poly1305 key length"))
@@ -1667,61 +1599,92 @@ fn encrypt_chunk(
     cipher: &ChaCha20Poly1305,
     counter: u64,
     is_final: bool,
-    plaintext: &[u8],
-) -> Result<Vec<u8>> {
+    chunk: &mut Vec<u8>,
+) -> Result<()> {
     let mut nonce = [0u8; 12];
     build_chunk_nonce(counter, is_final, &mut nonce);
     let nonce = Nonce::try_from(&nonce[..])
         .map_err(|_| AgeError::Crypto("ChaCha20-Poly1305 nonce length"))?;
     cipher
-        .encrypt(&nonce, plaintext)
+        .encrypt_in_place(&nonce, b"", chunk)
         .map_err(|_| AgeError::Crypto("ChaCha20-Poly1305 encryption"))
 }
 
 fn decrypt_chunk(
     cipher: &ChaCha20Poly1305,
-    ciphertext: &[u8],
+    ciphertext: &mut [u8],
     counter: u64,
     is_final: bool,
-) -> Result<Option<Vec<u8>>> {
+) -> bool {
+    let Some(tag_offset) = ciphertext.len().checked_sub(TAG_LENGTH) else {
+        return false;
+    };
+    let (body, tag) = ciphertext.split_at_mut(tag_offset);
     let mut nonce = [0u8; 12];
     build_chunk_nonce(counter, is_final, &mut nonce);
-    let nonce = Nonce::try_from(&nonce[..])
-        .map_err(|_| AgeError::Crypto("ChaCha20-Poly1305 nonce length"))?;
-    Ok(cipher.decrypt(&nonce, ciphertext).ok())
+    let nonce = Nonce::from(nonce);
+    let tag = chacha20poly1305::Tag::try_from(&*tag).expect("fixed tag length");
+    cipher
+        .decrypt_inout_detached(&nonce, b"", body.into(), &tag)
+        .is_ok()
 }
 
-fn build_chunk_nonce(counter: u64, is_final: bool, nonce: &mut [u8; 12]) {
+pub(crate) fn build_chunk_nonce(counter: u64, is_final: bool, nonce: &mut [u8; 12]) {
     nonce.fill(0);
     nonce[3..11].copy_from_slice(&counter.to_be_bytes());
     nonce[11] = u8::from(is_final);
 }
 
-fn read_stream_header(input: &mut impl Read, options: AgeReadOptions) -> Result<ParsedHeader> {
+fn read_stream_header(
+    input: &mut impl BufRead,
+    options: AgeReadOptions,
+) -> Result<(ParsedHeader, usize)> {
     let mut bytes = Vec::new();
     let mut line_start = 0usize;
     loop {
         if bytes.len() >= options.max_header_bytes {
             return Err(AgeError::LimitExceeded("header is too large"));
         }
-        let Some(byte) = read_one(input)? else {
-            return match parse_header(&bytes, options) {
-                Ok(_) => Err(AgeError::Truncated),
-                Err(error) => Err(error),
-            };
+        let data = match input.fill_buf() {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
         };
-        bytes.push(byte);
-        if byte != b'\n' {
-            continue;
+        if data.is_empty() {
+            return parse_header(&bytes, options);
         }
-        let line = bytes
-            .get(line_start..bytes.len().saturating_sub(1))
-            .ok_or(AgeError::InvalidHeader("invalid header cursor"))?;
-        if line.starts_with(b"--- ") {
-            let (header, _) = parse_header(&bytes, options)?;
-            return Ok(header);
+        let data = &data[..data.len().min(options.max_header_bytes - bytes.len())];
+        let newline = data.iter().position(|byte| *byte == b'\n');
+        let count = newline.map_or(data.len(), |index| index + 1);
+        bytes.extend_from_slice(&data[..count]);
+        input.consume(count);
+        if newline.is_some() {
+            let line = &bytes[line_start..];
+            if line_start == 0 && line != crate::codec::VERSION_LINE {
+                return Err(AgeError::InvalidHeader("unsupported version"));
+            }
+            if line.starts_with(b"--- ") {
+                return parse_header(&bytes, options);
+            }
+            line_start = bytes.len();
         }
-        line_start = bytes.len();
+    }
+}
+
+struct HeaderSourceAt<'a, R> {
+    source: &'a mut R,
+    offset: u64,
+    end: u64,
+}
+
+impl<R: ReaderAt> Read for HeaderSourceAt<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = buffer
+            .len()
+            .min(usize::try_from(self.end - self.offset).unwrap_or(usize::MAX));
+        read_full_at(self.source, &mut buffer[..count], self.offset).map_err(age_error_into_io)?;
+        self.offset += count as u64;
+        Ok(count)
     }
 }
 
@@ -1730,71 +1693,51 @@ fn read_header_at<R: ReaderAt>(
     encrypted_size: u64,
     options: AgeReadOptions,
 ) -> Result<(ParsedHeader, u64)> {
-    let mut bytes = Vec::new();
-    let mut line_start = 0usize;
-    loop {
-        if bytes.len() >= options.max_header_bytes {
-            return Err(AgeError::LimitExceeded("header is too large"));
-        }
-        let offset = u64::try_from(bytes.len())
-            .map_err(|_| AgeError::LimitExceeded("header is too large"))?;
-        if offset >= encrypted_size {
-            return match parse_header(&bytes, options) {
-                Ok(_) => Err(AgeError::Truncated),
-                Err(error) => Err(error),
-            };
-        }
-        let mut byte = [0u8; 1];
-        read_full_at(source, &mut byte, offset)?;
-        bytes.push(byte[0]);
-        if byte[0] != b'\n' {
-            continue;
-        }
-        let line = bytes
-            .get(line_start..bytes.len().saturating_sub(1))
-            .ok_or(AgeError::InvalidHeader("invalid header cursor"))?;
-        if line.starts_with(b"--- ") {
-            let (header, _) = parse_header(&bytes, options)?;
-            let header_size = u64::try_from(bytes.len())
-                .map_err(|_| AgeError::LimitExceeded("header is too large"))?;
-            return Ok((header, header_size));
-        }
-        line_start = bytes.len();
-    }
+    let source = HeaderSourceAt {
+        source,
+        offset: 0,
+        end: encrypted_size.min(options.max_header_bytes as u64),
+    };
+    let (header, size) = read_stream_header(&mut BufReader::with_capacity(4096, source), options)?;
+    Ok((header, size as u64))
 }
 
-fn unwrap_file_key(
+pub(crate) fn unwrap_file_key(
     header: &ParsedHeader,
     identities: &[AgeIdentity],
 ) -> Result<Zeroizing<Vec<u8>>> {
-    if identities.is_empty() {
-        return Err(AgeError::InvalidKey("at least one identity is required"));
-    }
-    if header
-        .stanzas
-        .iter()
-        .any(|stanza| stanza.r#type == "scrypt")
-        && header.stanzas.len() != 1
-    {
-        return Err(AgeError::MixedScrypt);
-    }
-    let mut ordered_identities: Vec<&AgeIdentity> = identities.iter().collect();
-    ordered_identities.sort_by_key(|identity| {
-        !matches!(
+    let is_native = |identity: &&AgeIdentity| {
+        matches!(
             identity,
             AgeIdentity::X25519 { .. } | AgeIdentity::Hybrid { .. } | AgeIdentity::Scrypt { .. }
         )
-    });
-    let mut file_key = None;
-    for identity in ordered_identities {
-        if let Some(candidate) = identity.file_key_from_stanzas(&header.stanzas)? {
-            file_key = Some(candidate);
-            break;
+    };
+    let ordered = identities
+        .iter()
+        .filter(is_native)
+        .chain(identities.iter().filter(|identity| !is_native(identity)));
+    unwrap_with_identities(
+        header,
+        ordered.map(|identity| identity as &dyn crate::Identity),
+    )
+}
+
+pub(crate) fn unwrap_with_identities<'a>(
+    header: &ParsedHeader,
+    identities: impl IntoIterator<Item = &'a dyn crate::Identity>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut identities = identities.into_iter().peekable();
+    if identities.peek().is_none() {
+        return Err(AgeError::InvalidKey("at least one identity is required"));
+    }
+    reject_mixed_scrypt(&header.stanzas)?;
+    for identity in identities {
+        if let Some(file_key) = identity.unwrap(&header.stanzas)? {
+            verify_header_mac(&header.header_prefix, &header.mac, &file_key[..])?;
+            return Ok(file_key);
         }
     }
-    let file_key = file_key.ok_or(AgeError::NoMatchingIdentity)?;
-    verify_header_mac(&header.header_prefix, &header.mac, &file_key[..])?;
-    Ok(file_key)
+    Err(AgeError::NoMatchingIdentity)
 }
 
 fn read_at_most(input: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
@@ -1811,7 +1754,7 @@ fn read_at_most(input: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
                     .ok_or(AgeError::LimitExceeded("input is too large"))?;
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(AgeError::Io(error)),
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(offset)
@@ -1825,7 +1768,7 @@ fn read_one(input: &mut impl Read) -> Result<Option<u8>> {
             Ok(1) => return Ok(Some(byte[0])),
             Ok(_) => return Err(AgeError::InvalidFormat("reader returned too much data")),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(AgeError::Io(error)),
+            Err(error) => return Err(error.into()),
         }
     }
 }
@@ -1905,9 +1848,10 @@ fn plaintext_size(encrypted_size: u64, chunks: u64) -> Result<u64> {
         .ok_or(AgeError::InvalidFormat("invalid encrypted payload size"))
 }
 
-fn age_error_as_io(error: &AgeError) -> io::Error {
-    let kind = match error {
+fn age_error_kind(error: &AgeError) -> io::ErrorKind {
+    match error {
         AgeError::Io(io_error) => io_error.kind(),
+        AgeError::MissingPlugin { .. } => io::ErrorKind::NotFound,
         AgeError::Truncated => io::ErrorKind::UnexpectedEof,
         AgeError::InvalidKey(_)
         | AgeError::InvalidFormat(_)
@@ -1928,10 +1872,13 @@ fn age_error_as_io(error: &AgeError) -> io::Error {
         | AgeError::InvalidIdentityLine { .. }
         | AgeError::MalformedRecipientLine { .. } => io::ErrorKind::InvalidData,
         AgeError::PassphraseMissing { .. } => io::ErrorKind::InvalidInput,
-    };
-    io::Error::new(kind, error.to_string())
+    }
 }
 
-fn clone_io_error(error: &io::Error) -> io::Error {
-    io::Error::new(error.kind(), error.to_string())
+pub(crate) fn age_error_into_io(error: AgeError) -> io::Error {
+    io::Error::new(age_error_kind(&error), error)
+}
+
+fn failed_stream(kind: io::ErrorKind) -> io::Error {
+    io::Error::new(kind, "age stream previously failed")
 }

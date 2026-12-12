@@ -22,7 +22,7 @@ ed25519-dalek = { version = "3.0.0", features = ["alloc", "pkcs8"] }
 getrandom = { version = "0.4", features = ["sys_rng"] }
 hkdf = "0.13.0"
 hmac = "0.13.0"
-hpke = { version = "0.14.1", features = ["nistp"] }
+hpke = { version = "0.15", features = ["nistp"] }
 md-5 = "0.11.0"
 neotales-x509 = "0.0.0-alpha.7"
 p256 = "0.14.0"
@@ -32,6 +32,9 @@ sha2 = "0.11"
 subtle = "2.6.1"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 zeroize = { version = "1.9.2", features = ["derive"] }
+
+[dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -40,7 +40,7 @@ mod pq_tests;
 #[cfg(test)]
 mod tests;
 
-pub use codec::{AgeArmor, maximum_armored_characters};
+pub use codec::{AgeArmor, AgeArmorReader, maximum_armored_characters};
 pub use error::{AgeError, AgeException, Error, Result};
 pub use file::{
     AgeFile, HeaderInspection, PostQuantumStatus, decrypt, decrypt_armored,

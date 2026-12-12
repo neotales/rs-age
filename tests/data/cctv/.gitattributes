@@ -1,0 +1,4 @@
+# Preserve upstream bytes (including malformed line endings and trailing spaces).
+* -text -diff whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
+.gitattributes text diff
+README.md text diff

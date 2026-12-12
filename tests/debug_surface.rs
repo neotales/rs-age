@@ -252,15 +252,7 @@ fn encrypt_writer_does_not_print_buffered_plaintext() {
 /// The callback and factory holders report presence, not contents.
 #[test]
 fn callback_and_factory_holders_report_presence() {
-    let empty = format!(
-        "{:?}",
-        ClientUi {
-            display_message: None,
-            request_value: None,
-            confirm: None,
-            wait_timer: None,
-        }
-    );
+    let empty = format!("{:?}", ClientUi::new());
     assert_eq!(
         empty,
         "ClientUi { display_message: false, request_value: false, confirm: false, wait_timer: false }"

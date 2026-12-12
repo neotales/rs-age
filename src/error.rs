@@ -4,6 +4,7 @@ use std::{fmt, io};
 
 /// An error raised while parsing, encrypting, or decrypting an age file.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum AgeError {
     /// A key, passphrase, or SSH input is not valid.
     InvalidKey(&'static str),
@@ -56,6 +57,13 @@ pub enum AgeError {
         /// The one-based line number.
         line: usize,
     },
+    /// The named age plugin executable could not be found.
+    MissingPlugin {
+        /// The validated plugin name, without the `age-plugin-` prefix.
+        name: String,
+        /// The process-spawn error.
+        source: io::Error,
+    },
     /// An underlying I/O operation failed.
     Io(io::Error),
 }
@@ -101,6 +109,9 @@ impl fmt::Display for AgeError {
             Self::MalformedRecipientLine { line } => {
                 write!(formatter, "malformed recipient at line {line}")
             }
+            Self::MissingPlugin { name, .. } => {
+                write!(formatter, "age-plugin-{name} executable not found")
+            }
             Self::Io(error) => write!(formatter, "age I/O operation failed: {error}"),
         }
     }
@@ -109,7 +120,7 @@ impl fmt::Display for AgeError {
 impl std::error::Error for AgeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(error) => Some(error),
+            Self::Io(error) | Self::MissingPlugin { source: error, .. } => Some(error),
             _ => None,
         }
     }
@@ -117,7 +128,10 @@ impl std::error::Error for AgeError {
 
 impl From<io::Error> for AgeError {
     fn from(error: io::Error) -> Self {
-        Self::Io(error)
+        match error.downcast::<Self>() {
+            Ok(error) => error,
+            Err(error) => Self::Io(error),
+        }
     }
 }
 

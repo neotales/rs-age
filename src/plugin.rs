@@ -39,6 +39,7 @@ pub type WaitTimer = Arc<dyn Fn(&str) + Send + Sync>;
 /// that asks for confirmation and gets no handler is a different bug from one
 /// that has all four installed.
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct ClientUi {
     /// Handles `msg` stanzas.
     pub display_message: Option<DisplayMessage>,
@@ -48,6 +49,45 @@ pub struct ClientUi {
     pub confirm: Option<Confirm>,
     /// Called when a plugin may be waiting for external user interaction.
     pub wait_timer: Option<WaitTimer>,
+}
+
+impl ClientUi {
+    /// Creates a client UI with no callbacks installed.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Installs a callback for plugin messages.
+    #[must_use]
+    pub fn with_display_message(mut self, callback: DisplayMessage) -> Self {
+        self.display_message = Some(callback);
+        self
+    }
+
+    /// Installs a callback for public or secret value prompts.
+    #[must_use]
+    pub fn with_request_value(mut self, callback: RequestValue) -> Self {
+        self.request_value = Some(callback);
+        self
+    }
+
+    /// Installs a callback for plugin confirmation prompts.
+    #[must_use]
+    pub fn with_confirm(mut self, callback: Confirm) -> Self {
+        self.confirm = Some(callback);
+        self
+    }
+
+    /// Installs a callback for plugin reads that wait for five seconds.
+    ///
+    /// The callback runs on a worker thread. The read waits for an in-flight
+    /// callback to return before proceeding, so it should not block on the plugin.
+    #[must_use]
+    pub fn with_wait_callback(mut self, callback: WaitTimer) -> Self {
+        self.wait_timer = Some(callback);
+        self
+    }
 }
 
 impl std::fmt::Debug for ClientUi {
@@ -137,7 +177,6 @@ pub struct PluginRecipient {
     encoding: Zeroizing<String>,
     identity: bool,
     ui: ClientUi,
-    labels: Arc<Mutex<Vec<String>>>,
 }
 
 impl std::fmt::Debug for PluginRecipient {
@@ -164,7 +203,6 @@ impl PluginRecipient {
             encoding: Zeroizing::new(encoding.as_ref().to_owned()),
             identity: false,
             ui,
-            labels: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -177,7 +215,6 @@ impl PluginRecipient {
             encoding: identity.encoding.clone(),
             identity: true,
             ui: identity.ui.clone(),
-            labels: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -255,12 +292,7 @@ impl PluginRecipient {
                 "plugin returned zero recipient stanzas",
             ));
         }
-        let labels = labels.unwrap_or_default();
-        self.labels
-            .lock()
-            .map_err(|_| plugin_protocol_error("plugin label lock poisoned"))?
-            .clone_from(&labels);
-        Ok((stanzas, labels))
+        Ok((stanzas, labels.unwrap_or_default()))
     }
 }
 
@@ -589,8 +621,7 @@ impl Plugin {
         let mut expected_labels = None;
         for (index, file_key) in file_keys.iter().enumerate() {
             for recipient in &parsed {
-                let (stanzas, mut labels) = recipient.wrap_with_labels(file_key)?;
-                labels.sort();
+                let (stanzas, labels) = recipient.wrap_with_labels(file_key)?;
                 if let Some(expected) = &expected_labels
                     && expected != &labels
                 {
@@ -599,7 +630,7 @@ impl Plugin {
                 if expected_labels.is_none() {
                     expected_labels = Some(labels);
                 }
-                all_stanzas.push((index, stanzas.clone()));
+                all_stanzas.push((index, stanzas));
             }
         }
         if supports_labels {
@@ -637,18 +668,23 @@ impl Plugin {
                         .ok_or_else(|| plugin_protocol_error("missing plugin identity"))?,
                 ),
                 "recipient-stanza" => {
-                    if stanza.args.len() < 2 || stanza.args[0] != "0" {
+                    if stanza.args.len() < 2 {
                         return Err(plugin_protocol_error("invalid recipient stanza index"));
                     }
+                    let index = stanza.args[0]
+                        .parse::<usize>()
+                        .map_err(|_| plugin_protocol_error("invalid recipient stanza index"))?;
                     let recipient_stanza = Stanza::new(
                         stanza.args[1].clone(),
                         stanza.args[2..].to_vec(),
                         stanza.body,
                     );
-                    if let Some(file) = files.last_mut() {
-                        file.push(recipient_stanza);
-                    } else {
+                    if index == files.len() {
                         files.push(vec![recipient_stanza]);
+                    } else if index.checked_add(1) == Some(files.len()) {
+                        files[index].push(recipient_stanza);
+                    } else {
+                        return Err(plugin_protocol_error("unexpected recipient stanza index"));
                     }
                 }
                 "done" => break,
@@ -757,7 +793,7 @@ impl PluginContext {
         if response.r#type == "fail" {
             return Err(plugin_protocol_error("client rejected value request"));
         }
-        if response.r#type != "ok" {
+        if response.r#type != "ok" || !response.args.is_empty() {
             return Err(plugin_protocol_error("invalid value response"));
         }
         Ok(Zeroizing::new(response.body))
@@ -844,7 +880,10 @@ fn open_client_connection(name: &str, protocol: &str) -> Result<ClientConnection
         .spawn()
         .map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
-                AgeError::InvalidKey("age plugin executable not found")
+                AgeError::MissingPlugin {
+                    name: name.to_owned(),
+                    source: error,
+                }
             } else {
                 AgeError::Io(error)
             }
@@ -870,20 +909,42 @@ fn read_client_stanza(
     ui: &ClientUi,
     name: &str,
 ) -> Result<Stanza> {
-    let cancel = ui.wait_timer.as_ref().map(|timer| {
-        let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
-        let timer = Arc::clone(timer);
-        let name = name.to_owned();
+    let _wait = ui
+        .wait_timer
+        .as_ref()
+        .map(|timer| WaitGuard::start(Duration::from_secs(5), Arc::clone(timer), name.to_owned()));
+    read_stanza(&mut connection.input)
+}
+
+struct WaitGuard {
+    cancel: mpsc::Sender<()>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl WaitGuard {
+    fn start(delay: Duration, timer: WaitTimer, name: String) -> Self {
+        let (cancel, receiver) = mpsc::channel();
         let worker = thread::spawn(move || {
-            if cancel_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            if receiver.recv_timeout(delay) == Err(mpsc::RecvTimeoutError::Timeout)
+                && receiver.try_recv() == Err(mpsc::TryRecvError::Empty)
+            {
                 timer(&name);
             }
         });
-        (cancel_tx, worker)
-    });
-    let result = read_stanza(&mut connection.input);
-    drop(cancel);
-    result
+        Self {
+            cancel,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        let _ = self.cancel.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 fn sanitize_terminal_text(raw: &[u8]) -> String {
@@ -1091,7 +1152,8 @@ fn plugin_response_error(_body: &[u8]) -> AgeError {
 mod tests {
     use std::{
         io::{self, Write},
-        sync::{Arc, Mutex},
+        sync::{Arc, Mutex, mpsc},
+        time::{Duration, Instant},
     };
 
     use zeroize::Zeroizing;
@@ -1100,6 +1162,69 @@ mod tests {
         encode_identity, encode_recipient, parse_identity, parse_recipient, valid_plugin_name,
     };
     use crate::{Identity, Plugin, Recipient, Result, Stanza};
+
+    // The private timer allows short real deadlines without an external plugin.
+    #[test]
+    fn wait_callback_does_not_fire_on_immediate_completion() {
+        let (tx, rx) = mpsc::channel();
+        let timer = Arc::new(move |_: &str| {
+            tx.send(()).expect("notify");
+        });
+        drop(super::WaitGuard::start(
+            Duration::from_secs(5),
+            timer,
+            "test".into(),
+        ));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn wait_callback_fires_once_on_genuine_timeout() {
+        let (tx, rx) = mpsc::channel();
+        let timer = Arc::new(move |name: &str| {
+            tx.send(name.to_owned()).expect("notify");
+        });
+        let delay = Duration::from_millis(20);
+        let started = Instant::now();
+        let guard = super::WaitGuard::start(delay, timer, "test".into());
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("timed out callback"),
+            "test"
+        );
+        assert!(started.elapsed() >= delay);
+        drop(guard);
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn wait_callback_cancellation_joins_in_flight_callback() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (drop_tx, drop_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let timer = Arc::new(move |_: &str| {
+            started_tx.send(()).expect("callback started");
+            release_rx
+                .lock()
+                .expect("receiver")
+                .recv_timeout(Duration::from_secs(2))
+                .expect("release");
+        });
+        let guard = super::WaitGuard::start(Duration::ZERO, timer, "test".into());
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("callback started");
+        let dropping = std::thread::spawn(move || {
+            drop(guard);
+            drop_tx.send(()).expect("drop finished");
+        });
+        let before_release = drop_rx.recv_timeout(Duration::from_millis(20));
+        release_tx.send(()).expect("release callback");
+        dropping.join().expect("drop joined");
+        assert_eq!(before_release, Err(mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(drop_rx.try_recv(), Ok(()));
+    }
 
     #[test]
     fn plugin_names_and_encodings_match_protocol() {

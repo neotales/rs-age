@@ -62,12 +62,11 @@ fn client_callback_types_are_nameable() {
     let confirm: Confirm = Arc::new(|_name, _message, _yes, _no| Ok(true));
     let wait_timer: WaitTimer = Arc::new(|_reason| {});
 
-    let ui = ClientUi {
-        display_message: Some(display_message),
-        request_value: Some(request_value),
-        confirm: Some(confirm),
-        wait_timer: Some(wait_timer),
-    };
+    let ui = ClientUi::new()
+        .with_display_message(display_message)
+        .with_request_value(request_value)
+        .with_confirm(confirm)
+        .with_wait_callback(wait_timer);
 
     // Invoked through the public surface rather than only constructed, so an
     // alias that resolves but names the wrong shape would fail here too.
@@ -363,12 +362,33 @@ fn plugin_identity_factory_unwraps_a_real_file_key() {
 
     let file_key = [0x5au8; 16];
     let stanza = recipient.wrap(&file_key).expect("wrap");
+    let second_key = [0x37u8; 16];
+    let second = recipient.wrap(&second_key).expect("wrap second file key");
     let input = format!(
-        "-> add-identity {encoding}\n\n-> recipient-stanza 0 {kind} {share}\n{body}\n-> done\n\n-> ok\n\n",
+        "-> add-identity {encoding}\n\n-> recipient-stanza 0 {kind} {share}\n{body}\n-> recipient-stanza 1 {kind} {share2}\n{body2}\n-> done\n\n-> ok\n\n-> ok\n\n",
         kind = stanza.r#type,
         share = stanza.args[0],
         body = STANDARD_NO_PAD.encode(&stanza.body),
+        share2 = second.args[0],
+        body2 = STANDARD_NO_PAD.encode(&second.body),
     );
+    for invalid in ["-1", "2", "invalid"] {
+        let invalid_input = input.replacen(
+            "recipient-stanza 1",
+            &format!("recipient-stanza {invalid}"),
+            1,
+        );
+        assert!(
+            plugin
+                .run_with_io(
+                    &["--age-plugin=identity-v1".to_owned()],
+                    Cursor::new(invalid_input),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .is_err()
+        );
+    }
     let output = Arc::new(Mutex::new(Vec::new()));
     let code = plugin
         .run_with_io(
@@ -386,6 +406,27 @@ fn plugin_identity_factory_unwraps_a_real_file_key() {
     let (fields, key) = first_stanza(&output, "file-key");
     assert_eq!(fields, ["0"], "{output}");
     assert_eq!(key, file_key, "{output}");
+    let (_, next) = output
+        .split_once("-> file-key 1\n")
+        .expect("second file key");
+    assert_eq!(
+        next.lines().next(),
+        Some(STANDARD_NO_PAD.encode(second_key).as_str())
+    );
+}
+
+#[test]
+fn missing_plugin_retains_name_and_spawn_cause() {
+    let name = format!("neotales-test-missing-{}", std::process::id());
+    let identity = PluginIdentity::without_data(&name, ClientUi::default()).expect("identity");
+    let error = Identity::unwrap(
+        &identity,
+        &[Stanza::new("fixture", [] as [&str; 0], Vec::new())],
+    )
+    .expect_err("no executable for the synthetic test plugin");
+    assert!(
+        matches!(error, Error::MissingPlugin { name: actual, source } if actual == name && source.kind() == io::ErrorKind::NotFound)
+    );
 }
 
 /// The factory aliases are the parameter types of the public builders, and the
@@ -410,4 +451,84 @@ fn plugin_name_reaches_the_public_recipient_encoding() {
         parse_plugin_recipient(&encoding).expect("parse").0,
         plugin.name()
     );
+}
+
+struct FixtureIdentity;
+
+impl Identity for FixtureIdentity {
+    fn unwrap(&self, stanzas: &[Stanza]) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        Ok(stanzas
+            .first()
+            .map(|stanza| Zeroizing::new(stanza.body.clone())))
+    }
+}
+
+#[test]
+fn plugin_request_value_accepts_empty_body_but_rejects_ok_arguments() {
+    let plugin = Plugin::new("example")
+        .expect("plugin")
+        .handle_identity(Arc::new(|_, context| {
+            assert!(context.request_value("prompt", false)?.is_empty());
+            Ok(Box::new(FixtureIdentity))
+        }));
+    let identity = encode_identity("example", &[]).expect("identity");
+    for (response, succeeds) in [("-> ok\n\n", true), ("-> ok unexpected\n\n", false)] {
+        let key = STANDARD_NO_PAD.encode([5; 16]);
+        let input = format!(
+            "-> add-identity {identity}\n\n-> recipient-stanza 0 test\n{key}\n-> done\n\n{response}-> ok\n\n"
+        );
+        let result = plugin.run_with_io(
+            &["--age-plugin=identity-v1".to_owned()],
+            Cursor::new(input),
+            io::sink(),
+            io::sink(),
+        );
+        assert_eq!(result.is_ok(), succeeds);
+    }
+}
+
+struct OrderedLabels(Vec<String>);
+
+impl Recipient for OrderedLabels {
+    fn wrap(&self, key: &[u8]) -> Result<Vec<Stanza>> {
+        Ok(vec![Stanza::new("test", [] as [&str; 0], key)])
+    }
+
+    fn wrap_with_labels(&self, key: &[u8]) -> Result<(Vec<Stanza>, Vec<String>)> {
+        Ok((self.wrap(key)?, self.0.clone()))
+    }
+}
+
+#[test]
+fn plugin_recipient_requires_the_same_label_order() {
+    let plugin = Plugin::new("example")
+        .expect("plugin")
+        .handle_recipient(Arc::new(|data, _| {
+            let labels = if data == [0] { ["z", "a"] } else { ["a", "z"] };
+            Ok(Box::new(OrderedLabels(labels.map(str::to_owned).to_vec())))
+        }));
+    let first = encode_recipient("example", &[0]).expect("first encoding");
+    let other = encode_recipient("example", &[1]).expect("other encoding");
+    let key = STANDARD_NO_PAD.encode([5; 16]);
+    for (second, succeeds) in [(&first, true), (&other, false)] {
+        let input = format!(
+            "-> add-recipient {first}\n\n-> add-recipient {second}\n\n-> extension-labels\n\n-> wrap-file-key\n{key}\n-> done\n\n-> ok\n\n-> ok\n\n-> ok\n\n"
+        );
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let result = plugin.run_with_io(
+            &["--age-plugin=recipient-v1".to_owned()],
+            Cursor::new(input),
+            Buffer(Arc::clone(&output)),
+            io::sink(),
+        );
+        assert_eq!(result.is_ok(), succeeds);
+        if succeeds {
+            assert!(
+                output
+                    .lock()
+                    .expect("output")
+                    .starts_with(b"-> labels z a\n\n")
+            );
+        }
+    }
 }

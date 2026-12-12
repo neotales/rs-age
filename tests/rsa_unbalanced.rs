@@ -2,7 +2,7 @@
 
 #![allow(deprecated)]
 
-use neotales_age::{AgeFile, AgeIdentity, AgeRecipient};
+use neotales_age::{AgeError, AgeFile, AgeIdentity, AgeRecipient};
 use zeroize::Zeroizing;
 
 const PRIVATE_PKCS1: &str = include_str!("data/rsa-unbalanced-pkcs1.pem");
@@ -32,5 +32,24 @@ fn age_imports_unbalanced_rsa_formats_and_decrypts() {
             AgeFile::decrypt(&encrypted, &[identity]).expect("unbalanced RSA decrypt"),
             b"unbalanced fixture payload"
         );
+    }
+}
+
+#[test]
+fn mismatched_encrypted_ssh_identity_preserves_the_pem_for_retry() {
+    let other = include_str!("data/rsa-16384-test-vector.pub");
+    let recipient = AgeRecipient::from_ssh_public_key(other).expect("public fixture");
+    let encrypted = AgeFile::encrypt(b"test payload", &[recipient]).expect("encrypt");
+    let identity = AgeIdentity::from_encrypted_ssh_private_key(other, PRIVATE_ENCRYPTED, || {
+        Ok(Zeroizing::new(PASSPHRASE.to_vec()))
+    })
+    .expect("encrypted private fixture with different public key");
+    for _ in 0..2 {
+        assert!(matches!(
+            AgeFile::decrypt(&encrypted, std::slice::from_ref(&identity)),
+            Err(AgeError::InvalidKey(
+                "mismatched private and public SSH key"
+            ))
+        ));
     }
 }

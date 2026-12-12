@@ -5,7 +5,7 @@
 use std::fmt;
 
 use {
-    rsa::PublicKey as RsaPublicKey,
+    rsa::{PublicKey as RsaPublicKey, traits::PublicKeyParts as _},
     zeroize::{Zeroize, Zeroizing},
 };
 
@@ -19,7 +19,7 @@ use crate::{
     error::{AgeError, Result},
     header::Stanza,
     pq,
-    ssh::{SshEd25519Key, SshEd25519PublicKey, SshRsaKey, SshRsaPublicKey},
+    ssh::{self, SshEd25519Key, SshEd25519PublicKey, SshRsaKey, SshRsaPublicKey},
     tagged,
 };
 
@@ -46,6 +46,7 @@ const POSTQUANTUM_RECIPIENT_LABELS: &[&str] = &[POSTQUANTUM_LABEL];
 /// A recipient that can wrap an age file key.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum AgeRecipient {
     /// A native age X25519 recipient.
     X25519 {
@@ -121,6 +122,11 @@ impl crate::Recipient for AgeRecipient {
 
     fn labels(&self) -> &'static [&'static str] {
         AgeRecipient::labels(self)
+    }
+
+    fn wrap_with_labels(&self, file_key: &[u8]) -> Result<(Vec<Stanza>, Vec<String>)> {
+        let (stanza, labels) = AgeRecipient::wrap_with_labels(self, file_key)?;
+        Ok((vec![stanza], labels))
     }
 }
 
@@ -387,11 +393,12 @@ impl AgeRecipient {
         }
     }
 
-    /// Returns this native or tagged recipient's Bech32 public key.
+    /// Returns the Bech32 public key or a comment-free SSH `authorized_keys` line.
     ///
     /// # Errors
     ///
-    /// Returns [`AgeError::Unsupported`] for passphrase and SSH recipients.
+    /// Returns [`AgeError::Unsupported`] for passphrase recipients or an
+    /// encoding error for an invalid public key.
     pub fn to_public_key(&self) -> Result<String> {
         match self {
             Self::X25519 { public_key } => bech32::encode("age", public_key),
@@ -400,8 +407,10 @@ impl AgeRecipient {
             }
             Self::P256Tag { public_key } => bech32::encode(tagged::CLASSIC_HRP, public_key),
             Self::MlKem768P256Tag { public_key } => bech32::encode(tagged::HYBRID_HRP, public_key),
-            _ => Err(AgeError::Unsupported(
-                "only native recipients have an age public key",
+            Self::SshEd25519 { wire_key, .. } => ssh::public_key_line(wire_key),
+            Self::SshRsa { public_key, .. } => SshRsaKey::export_public_key(public_key),
+            Self::Scrypt { .. } => Err(AgeError::Unsupported(
+                "passphrase recipients have no public key",
             )),
         }
     }
@@ -644,11 +653,12 @@ impl AgeRecipient {
         }
     }
 
-    /// Returns the labels that this recipient contributes to a file header.
+    /// Returns the static compatibility labels for this recipient.
     ///
     /// All recipients in one encryption operation must have identical label
     /// sets. In particular, the `postquantum` label prevents a hybrid
     /// recipient from being mixed with a classic recipient.
+    /// Passphrase recipients also generate a fresh uniqueness label on wrap.
     #[must_use]
     pub fn labels(&self) -> &'static [&'static str] {
         match self {
@@ -662,7 +672,7 @@ impl AgeRecipient {
     /// Returns whether this recipient can be combined with `other`.
     #[must_use]
     pub fn compatible_with(&self, other: &Self) -> bool {
-        self.labels() == other.labels()
+        !self.is_scrypt() && !other.is_scrypt() && self.labels() == other.labels()
     }
 
     /// Validates that all recipients have the same compatibility labels.
@@ -670,11 +680,15 @@ impl AgeRecipient {
     /// # Errors
     ///
     /// Returns [`AgeError::InvalidKey`] when a post-quantum recipient would be
-    /// mixed with a classic recipient.
+    /// mixed with a classic recipient, or [`AgeError::MixedScrypt`] when a
+    /// passphrase recipient is combined with another recipient.
     pub fn validate_labels(recipients: &[Self]) -> Result<()> {
         let Some(first) = recipients.first() else {
             return Ok(());
         };
+        if recipients.len() > 1 && recipients.iter().any(Self::is_scrypt) {
+            return Err(AgeError::MixedScrypt);
+        }
         if recipients
             .iter()
             .all(|recipient| recipient.labels() == first.labels())
@@ -689,11 +703,25 @@ impl AgeRecipient {
 
     /// Wraps a file key and returns the stanza with its compatibility labels.
     ///
+    /// Passphrase recipients include a fresh random label to prevent mixing.
+    ///
     /// # Errors
     ///
     /// Returns the same errors as [`AgeRecipient::wrap`].
-    pub fn wrap_with_labels(&self, file_key: &[u8]) -> Result<(Stanza, Vec<&'static str>)> {
-        Ok((self.wrap(file_key)?, self.labels().to_vec()))
+    pub fn wrap_with_labels(&self, file_key: &[u8]) -> Result<(Stanza, Vec<String>)> {
+        let stanza = self.wrap(file_key)?;
+        if self.is_scrypt() {
+            use std::fmt::Write as _;
+            let mut unique = String::with_capacity(32);
+            for byte in random_array::<16>()? {
+                write!(unique, "{byte:02x}").expect("hex formatting");
+            }
+            return Ok((stanza, vec![unique, POSTQUANTUM_LABEL.to_owned()]));
+        }
+        Ok((
+            stanza,
+            self.labels().iter().map(ToString::to_string).collect(),
+        ))
     }
 
     /// Wraps a 16-byte file key in a recipient stanza.
@@ -790,6 +818,7 @@ fn wrap_ssh_ed25519(public_key: &[u8; 32], wire_key: &[u8], file_key: &[u8]) -> 
 }
 
 fn wrap_ssh_rsa(public_key: &RsaPublicKey, wire_key: &[u8], file_key: &[u8]) -> Result<Stanza> {
+    ssh::validate_ssh_rsa_modulus(public_key.n().as_ref().bit_width() as usize)?;
     let body = rsa_oaep_encrypt(public_key, file_key)?;
     Ok(Stanza::new("ssh-rsa", [ssh_fingerprint(wire_key)], body))
 }

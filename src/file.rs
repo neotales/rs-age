@@ -3,52 +3,51 @@
 use std::{
     borrow::Cow,
     fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::Path,
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use {
-    chacha20poly1305::{
-        ChaCha20Poly1305, Nonce,
-        aead::{Aead, KeyInit},
-    },
-    zeroize::{Zeroize, Zeroizing},
-};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    AgeArmor, AgeIdentity, AgeReadOptions, AgeRecipient,
+    AgeArmor, AgeArmorReader, AgeDecryptReader, AgeEncryptReader, AgeIdentity, AgeReadOptions,
+    AgeRecipient,
     codec::{
-        STREAM_CHUNK_SIZE, STREAM_NONCE_SIZE, STREAM_TAG_LENGTH, maximum_armored_characters,
-        maximum_binary_bytes, starts_with_begin_marker,
+        ARMOR_PROBE_BYTES, STREAM_NONCE_SIZE, maximum_armored_characters, starts_with_begin_marker,
     },
     crypto::{hkdf_sha256, random_array},
     error::{AgeError, Result},
-    header::{build_header, parse_header, verify_header_mac},
+    header::{build_header, parse_header},
+    streaming::{age_error_into_io, unwrap_file_key, unwrap_with_identities},
 };
 
-const CHUNK_SIZE: usize = STREAM_CHUNK_SIZE;
-const TAG_LENGTH: usize = STREAM_TAG_LENGTH;
 const PAYLOAD_NONCE_LENGTH: usize = STREAM_NONCE_SIZE;
 const ARMOR_BINARY_LINE_LENGTH: usize = 48;
 
-/// Post-quantum assessment of an age file header returned by [`AgeFile::inspect`].
+/// Unauthenticated syntactic classification of recipient stanza names.
+///
+/// A known classical name takes precedence (`No`). Otherwise an unknown name
+/// or a header with only grease yields `Unknown`. `Yes` requires at least one
+/// known post-quantum name and no other non-grease names outside that class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PostQuantumStatus {
     /// Every non-grease recipient stanza uses a known post-quantum construction.
     Yes,
     /// At least one recipient stanza uses a known classical-only construction.
     No,
-    /// The header contains an unknown non-grease recipient stanza type.
+    /// No classical names, but at least one unknown name or only grease.
     Unknown,
 }
 
-/// Metadata parsed from an age header without decrypting the payload.
+/// Unauthenticated metadata parsed from an age header, not a security guarantee.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct HeaderInspection {
-    /// Recipient stanza types in header order, excluding empty/padding grease types when queried separately.
+    /// Recipient stanza types in header order, including grease.
     pub stanza_types: Vec<String>,
-    /// Whether the recipient stanzas guarantee post-quantum security.
+    /// Syntactic classification; the header and stanza bodies are not authenticated.
     pub post_quantum: PostQuantumStatus,
 }
 
@@ -101,19 +100,25 @@ impl AgeFile {
         let file_key = Zeroizing::new(random_array::<16>()?);
         let mut stanzas = Vec::new();
         let mut expected_labels: Option<Vec<String>> = None;
+        let mut labels_match = true;
         for recipient in recipients {
             let (mut wrapped, mut labels) = recipient.wrap_with_labels(&file_key[..])?;
             labels.sort();
-            if let Some(expected) = &expected_labels
-                && expected != &labels
-            {
-                return Err(AgeError::InvalidKey("incompatible age recipient labels"));
-            }
+            labels_match &= expected_labels
+                .as_ref()
+                .is_none_or(|expected| expected == &labels);
             expected_labels.get_or_insert(labels);
+            if recipients.len() != 1 && wrapped.iter().any(is_scrypt_stanza) {
+                return Err(AgeError::MixedScrypt);
+            }
             stanzas.append(&mut wrapped);
             if stanzas.len() > 1024 {
                 return Err(AgeError::LimitExceeded("too many recipient stanzas"));
             }
+        }
+        reject_mixed_scrypt(&stanzas)?;
+        if !labels_match {
+            return Err(AgeError::InvalidKey("incompatible age recipient labels"));
         }
         let header = build_header(&stanzas, &file_key[..])?;
         let mut output = Vec::new();
@@ -149,7 +154,11 @@ impl AgeFile {
         result
     }
 
-    /// Decrypts a binary or armored age file into a file.
+    /// Incrementally decrypts a binary or armored age file into a temporary
+    /// file, replacing the destination only after successful EOF and sync.
+    ///
+    /// Unlike the buffered byte-slice APIs, memory does not grow with the
+    /// payload. On failure an existing destination is left unchanged.
     ///
     /// # Errors
     ///
@@ -164,11 +173,23 @@ impl AgeFile {
         let output_path = output_path.as_ref();
         ensure_distinct_paths(input_path, output_path)?;
         let mut input = File::open(input_path).map_err(AgeError::from)?;
+        let mut probe = Vec::new();
+        (&mut input)
+            .take(ARMOR_PROBE_BYTES as u64)
+            .read_to_end(&mut probe)?;
+        input.rewind()?;
         let (temporary_path, mut output) = create_temporary_output(output_path)?;
-        let result = Self::decrypt_reader(&mut input, &mut output, identities).and_then(|()| {
-            output.sync_all().map_err(AgeError::from)?;
-            std::fs::rename(&temporary_path, output_path).map_err(AgeError::from)
-        });
+        let decrypted = if starts_with_begin_marker(&probe) {
+            AgeDecryptReader::new(AgeArmorReader::new(input), identities)
+                .and_then(|mut reader| io::copy(&mut reader, &mut output).map_err(AgeError::from))
+        } else {
+            AgeDecryptReader::new(input, identities)
+                .and_then(|mut reader| io::copy(&mut reader, &mut output).map_err(AgeError::from))
+        };
+        let synced = decrypted.and_then(|_| output.sync_all().map_err(AgeError::from));
+        drop(output);
+        let result = synced
+            .and_then(|()| std::fs::rename(&temporary_path, output_path).map_err(AgeError::from));
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary_path);
         }
@@ -202,21 +223,8 @@ impl AgeFile {
         header: &[u8],
         identities: &[AgeIdentity],
     ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-        if identities.is_empty() {
-            return Err(AgeError::InvalidKey("at least one identity is required"));
-        }
         let (parsed, _) = parse_header(header, AgeReadOptions::default())?;
-        reject_mixed_scrypt(&parsed.stanzas)?;
-        let mut file_key = None;
-        for identity in identities {
-            if let Some(candidate) = identity.file_key_from_stanzas(&parsed.stanzas)? {
-                file_key = Some(candidate);
-                break;
-            }
-        }
-        let file_key = file_key.ok_or(AgeError::NoMatchingIdentity)?;
-        verify_header_mac(&parsed.header_prefix, &parsed.mac, &file_key[..])?;
-        Ok(file_key)
+        unwrap_file_key(&parsed, identities)
     }
 
     /// Encrypts bytes and returns the strict ASCII-armored representation.
@@ -229,6 +237,9 @@ impl AgeFile {
     }
 
     /// Inspects an age file header (binary or armored) without decrypting the payload.
+    ///
+    /// This is an unauthenticated syntactic classification of stanza names,
+    /// not a cryptographic guarantee. See [`PostQuantumStatus`] for precedence.
     ///
     /// # Errors
     ///
@@ -266,10 +277,17 @@ impl AgeFile {
         let mut saw_unknown = false;
         for kind in &stanza_types {
             match kind.as_str() {
-                "mlkem768x25519" | "mlkem768p256tag" | "mlkem768p256tagv2" | "scrypt" => {
+                "mlkem768x25519"
+                | "mlkem768p256tag"
+                | "mlkem768p256tagv2"
+                | "scrypt"
+                | "age-encryption.org/fido2prf"
+                | "fido"
+                | "sntrup761x25519" => {
                     saw_pq = true;
                 }
-                "X25519" | "ssh-ed25519" | "ssh-rsa" | "p256tag" | "p256tagv2" => {
+                "X25519" | "ssh-ed25519" | "ssh-rsa" | "p256tag" | "p256tagv2" | "piv-p256"
+                | "tpm-ecc" | "tlock" | "ledger-k256" | "gpg-v1" | "resign-pkesk-v1" => {
                     saw_classic = true;
                 }
                 other if other.ends_with("-grease") => {}
@@ -290,6 +308,8 @@ impl AgeFile {
     }
 
     /// Decrypts binary or automatically detected ASCII-armored bytes.
+    ///
+    /// Buffers the complete plaintext; no plaintext is returned on error.
     ///
     /// # Errors
     ///
@@ -316,9 +336,6 @@ impl AgeFile {
         options: AgeReadOptions,
     ) -> Result<Vec<u8>> {
         let options = options.validate()?;
-        if identities.is_empty() {
-            return Err(AgeError::InvalidKey("at least one identity is required"));
-        }
         let binary = if starts_with_begin_marker(ciphertext) {
             let armored = std::str::from_utf8(ciphertext)
                 .map_err(|_| AgeError::InvalidFormat("armor is not UTF-8"))?;
@@ -358,10 +375,10 @@ impl AgeFile {
         identities: &[Box<dyn crate::Identity>],
         options: AgeReadOptions,
     ) -> Result<Vec<u8>> {
-        if identities.is_empty() {
-            return Err(AgeError::InvalidKey("at least one identity is required"));
-        }
-        decrypt_binary_with_identities(ciphertext, identities, options)
+        let options = options.validate()?;
+        let (header, payload_offset) = parse_header(ciphertext, options)?;
+        let file_key = unwrap_with_identities(&header, identities.iter().map(Box::as_ref))?;
+        decrypt_buffered_payload(&ciphertext[payload_offset..], &file_key, options)
     }
 
     /// Decrypts a strict ASCII-armored string.
@@ -371,7 +388,7 @@ impl AgeFile {
     /// Returns [`AgeError`] for malformed armor, no matching identity, an
     /// invalid header MAC, or payload authentication failure.
     pub fn decrypt_armored(armored: &str, identities: &[AgeIdentity]) -> Result<Vec<u8>> {
-        Self::decrypt_with_options(armored.as_bytes(), identities, AgeReadOptions::default())
+        Self::decrypt_armored_with_options(armored, identities, AgeReadOptions::default())
     }
 
     /// Decrypts strict ASCII armor with explicit resource limits.
@@ -385,7 +402,8 @@ impl AgeFile {
         identities: &[AgeIdentity],
         options: AgeReadOptions,
     ) -> Result<Vec<u8>> {
-        Self::decrypt_with_options(armored.as_bytes(), identities, options)
+        let binary = AgeArmor::decode_with_options(armored, options)?;
+        decrypt_binary(&binary, identities, options)
     }
 
     /// Encrypts a reader into a binary writer without buffering plaintext.
@@ -434,7 +452,10 @@ impl AgeFile {
         armor.finish()
     }
 
-    /// Decrypts a bounded binary reader into a writer.
+    /// Decrypts binary or automatically detected armor into a writer.
+    ///
+    /// Buffers the input and plaintext before writing anything. Use
+    /// [`AgeDecryptReader`] for incremental decryption.
     ///
     /// # Errors
     ///
@@ -450,6 +471,8 @@ impl AgeFile {
 
     /// Decrypts a bounded reader with explicit resource limits.
     ///
+    /// Buffers input and plaintext before writing anything.
+    ///
     /// # Errors
     ///
     /// Returns [`AgeError`] for I/O errors, malformed input, no matching
@@ -461,13 +484,16 @@ impl AgeFile {
         options: AgeReadOptions,
     ) -> Result<()> {
         let options = options.validate()?;
-        let maximum = maximum_binary_input(options)?;
+        let maximum = maximum_armored_characters(options);
         let bytes = read_bounded(input, maximum)?;
         let plaintext = Self::decrypt_with_options(&bytes, identities, options)?;
         output.write_all(&plaintext).map_err(AgeError::from)
     }
 
     /// Decrypts a bounded armored reader into a writer.
+    ///
+    /// Buffers input and plaintext before writing anything. For incremental
+    /// decryption, compose [`AgeArmorReader`] and [`AgeDecryptReader`].
     ///
     /// # Errors
     ///
@@ -488,6 +514,8 @@ impl AgeFile {
 
     /// Decrypts a bounded armored reader with explicit resource limits.
     ///
+    /// Buffers input and plaintext before writing anything.
+    ///
     /// # Errors
     ///
     /// Returns [`AgeError`] for I/O errors, malformed armor, no matching
@@ -503,8 +531,7 @@ impl AgeFile {
         let bytes = read_bounded(input, maximum)?;
         let armored = std::str::from_utf8(&bytes)
             .map_err(|_| AgeError::InvalidFormat("armor is not UTF-8"))?;
-        let binary = AgeArmor::decode_with_options(armored, options)?;
-        let plaintext = Self::decrypt_with_options(&binary, identities, options)?;
+        let plaintext = Self::decrypt_armored_with_options(armored, identities, options)?;
         output.write_all(&plaintext).map_err(AgeError::from)
     }
 }
@@ -587,11 +614,15 @@ fn create_temporary_output(output_path: &Path) -> Result<(std::path::PathBuf, Fi
     for _ in 0..16 {
         let suffix = u64::from_be_bytes(random_array::<8>()?);
         let temporary_path = parent.join(format!(".{file_name}.neotales-age-{suffix:016x}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary_path)
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // A decrypting temporary file can already contain plaintext before EOF.
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&temporary_path) {
             Ok(output) => return Ok((temporary_path, output)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(AgeError::Io(error)),
@@ -603,46 +634,14 @@ fn create_temporary_output(output_path: &Path) -> Result<(std::path::PathBuf, Fi
     )))
 }
 
-fn validate_recipients(recipients: &[AgeRecipient]) -> Result<()> {
+pub(crate) fn validate_recipients(recipients: &[AgeRecipient]) -> Result<()> {
     if recipients.is_empty() {
         return Err(AgeError::InvalidKey("at least one recipient is required"));
     }
     if recipients.len() > 1024 {
         return Err(AgeError::LimitExceeded("too many recipient stanzas"));
     }
-    if recipients.iter().any(AgeRecipient::is_scrypt) && recipients.len() != 1 {
-        return Err(AgeError::MixedScrypt);
-    }
     AgeRecipient::validate_labels(recipients)
-}
-
-fn decrypt_binary_with_identities(
-    binary: &[u8],
-    identities: &[Box<dyn crate::Identity>],
-    options: AgeReadOptions,
-) -> Result<Vec<u8>> {
-    let (header, payload_offset) = parse_header(binary, options)?;
-    reject_mixed_scrypt(&header.stanzas)?;
-    let mut file_key = None;
-    for identity in identities {
-        if let Some(candidate) = identity.unwrap(&header.stanzas)? {
-            file_key = Some(candidate);
-            break;
-        }
-    }
-    let file_key = file_key.ok_or(AgeError::NoMatchingIdentity)?;
-    verify_header_mac(&header.header_prefix, &header.mac, &file_key[..])?;
-    let mut plaintext = Vec::new();
-    let payload = binary
-        .get(payload_offset..)
-        .ok_or(AgeError::InvalidHeader("payload offset is out of range"))?;
-    decrypt_payload(
-        &mut io::Cursor::new(payload),
-        &mut plaintext,
-        &file_key[..],
-        options,
-    )?;
-    Ok(plaintext)
 }
 
 fn decrypt_binary(
@@ -651,34 +650,27 @@ fn decrypt_binary(
     options: AgeReadOptions,
 ) -> Result<Vec<u8>> {
     let (header, payload_offset) = parse_header(binary, options)?;
-    reject_mixed_scrypt(&header.stanzas)?;
-    let mut file_key = None;
-    let mut ordered_identities: Vec<&AgeIdentity> = identities.iter().collect();
-    ordered_identities.sort_by_key(|identity| {
-        !matches!(
-            identity,
-            AgeIdentity::X25519 { .. } | AgeIdentity::Hybrid { .. } | AgeIdentity::Scrypt { .. }
-        )
-    });
-    for identity in ordered_identities {
-        if let Some(candidate) = identity.file_key_from_stanzas(&header.stanzas)? {
-            file_key = Some(candidate);
-            break;
-        }
-    }
-    let file_key = file_key.ok_or(AgeError::NoMatchingIdentity)?;
-    verify_header_mac(&header.header_prefix, &header.mac, &file_key[..])?;
-    let mut plaintext = Vec::new();
-    let payload = binary
-        .get(payload_offset..)
-        .ok_or(AgeError::InvalidHeader("payload offset is out of range"))?;
-    let mut payload_reader = io::Cursor::new(payload);
-    decrypt_payload(&mut payload_reader, &mut plaintext, &file_key[..], options)?;
-    Ok(plaintext)
+    let file_key = unwrap_file_key(&header, identities)?;
+    decrypt_buffered_payload(&binary[payload_offset..], &file_key, options)
 }
 
-fn reject_mixed_scrypt(stanzas: &[crate::Stanza]) -> Result<()> {
-    if stanzas.iter().any(|stanza| stanza.r#type == "scrypt") && stanzas.len() != 1 {
+fn decrypt_buffered_payload(
+    payload: &[u8],
+    file_key: &[u8],
+    options: AgeReadOptions,
+) -> Result<Vec<u8>> {
+    let mut reader = AgeDecryptReader::from_file_key(payload, file_key, options)?;
+    let mut plaintext = Zeroizing::new(Vec::new());
+    reader.read_to_end(&mut plaintext)?;
+    Ok(std::mem::take(&mut *plaintext))
+}
+
+fn is_scrypt_stanza(stanza: &crate::Stanza) -> bool {
+    stanza.r#type == "scrypt"
+}
+
+pub(crate) fn reject_mixed_scrypt(stanzas: &[crate::Stanza]) -> Result<()> {
+    if stanzas.len() != 1 && stanzas.iter().any(is_scrypt_stanza) {
         return Err(AgeError::MixedScrypt);
     }
     Ok(())
@@ -692,218 +684,9 @@ fn encrypt_payload<R: Read, W: Write>(
     let nonce = Zeroizing::new(random_array::<PAYLOAD_NONCE_LENGTH>()?);
     output.write_all(&nonce[..]).map_err(AgeError::from)?;
     let payload_key = Zeroizing::new(hkdf_sha256(file_key, &nonce[..], b"payload")?);
-    let cipher = ChaCha20Poly1305::new_from_slice(&payload_key[..])
-        .map_err(|_| AgeError::Crypto("ChaCha20-Poly1305 key length"))?;
-    let mut plaintext = Zeroizing::new(vec![0u8; CHUNK_SIZE]);
-    let mut chunk_nonce = Zeroizing::new([0u8; 12]);
-    let mut pending = None;
-    let mut counter = 0u64;
-    loop {
-        let read = if let Some(first) = pending.take() {
-            let buffer = plaintext.as_mut_slice();
-            buffer[0] = first;
-            1usize
-                .checked_add(read_chunk(input, &mut buffer[1..])?)
-                .ok_or(AgeError::LimitExceeded("input is too large"))?
-        } else {
-            read_chunk(input, plaintext.as_mut_slice())?
-        };
-        let is_final = if read < CHUNK_SIZE {
-            true
-        } else {
-            match read_one(input)? {
-                Some(byte) => {
-                    pending = Some(byte);
-                    false
-                }
-                None => true,
-            }
-        };
-
-        build_chunk_nonce(counter, is_final, &mut chunk_nonce);
-        let next_counter = counter
-            .checked_add(1)
-            .ok_or(AgeError::Crypto("payload counter overflow"))?;
-        let nonce = Nonce::try_from(&chunk_nonce[..])
-            .map_err(|_| AgeError::Crypto("ChaCha20-Poly1305 nonce length"))?;
-        let plaintext_chunk = plaintext
-            .get(..read)
-            .ok_or(AgeError::InvalidFormat("payload chunk is out of range"))?;
-        let ciphertext = cipher
-            .encrypt(&nonce, plaintext_chunk)
-            .map_err(|_| AgeError::Crypto("ChaCha20-Poly1305 encryption"))?;
-        output.write_all(&ciphertext).map_err(AgeError::from)?;
-        if is_final {
-            return Ok(());
-        }
-        counter = next_counter;
-    }
-}
-
-fn decrypt_payload<R: Read>(
-    input: &mut R,
-    output: &mut impl Write,
-    file_key: &[u8],
-    options: AgeReadOptions,
-) -> Result<()> {
-    let mut nonce = Zeroizing::new([0u8; PAYLOAD_NONCE_LENGTH]);
-    read_exact(input, nonce.as_mut_slice())?;
-    let payload_key = Zeroizing::new(hkdf_sha256(file_key, &nonce[..], b"payload")?);
-    let cipher = ChaCha20Poly1305::new_from_slice(&payload_key[..])
-        .map_err(|_| AgeError::Crypto("ChaCha20-Poly1305 key length"))?;
-    let mut encrypted = Zeroizing::new(vec![0u8; CHUNK_SIZE + TAG_LENGTH]);
-    let mut chunk_nonce = Zeroizing::new([0u8; 12]);
-    let mut counter = 0u64;
-    let mut total = 0usize;
-    loop {
-        let read = read_at_most(input, encrypted.as_mut_slice())?;
-        if read == 0 {
-            return Err(AgeError::Truncated);
-        }
-        if read < TAG_LENGTH {
-            return Err(AgeError::InvalidFormat("payload chunk is truncated"));
-        }
-        let plaintext_length = read - TAG_LENGTH;
-        if plaintext_length == 0 && counter != 0 {
-            return Err(AgeError::InvalidFormat(
-                "payload contains an empty non-final chunk",
-            ));
-        }
-
-        let ciphertext = encrypted
-            .get(..read)
-            .ok_or(AgeError::InvalidFormat("payload chunk is out of range"))?;
-        let is_short = read < encrypted.len();
-        let (decrypted, is_final) = if is_short {
-            (
-                decrypt_chunk(&cipher, ciphertext, counter, true, &mut chunk_nonce)?
-                    .ok_or(AgeError::AuthenticationFailed)?,
-                true,
-            )
-        } else if let Some(decrypted) =
-            decrypt_chunk(&cipher, ciphertext, counter, false, &mut chunk_nonce)?
-        {
-            (decrypted, false)
-        } else if let Some(decrypted) =
-            decrypt_chunk(&cipher, ciphertext, counter, true, &mut chunk_nonce)?
-        {
-            (decrypted, true)
-        } else {
-            return Err(AgeError::AuthenticationFailed);
-        };
-
-        if decrypted.len() != plaintext_length {
-            return Err(AgeError::AuthenticationFailed);
-        }
-        total = total
-            .checked_add(plaintext_length)
-            .ok_or(AgeError::LimitExceeded("payload is too large"))?;
-        if total > options.max_payload_bytes {
-            return Err(AgeError::LimitExceeded("payload is too large"));
-        }
-        if is_final {
-            reject_trailing_data(input)?;
-        }
-        output.write_all(&decrypted).map_err(AgeError::from)?;
-        if is_final {
-            return Ok(());
-        }
-        counter = counter
-            .checked_add(1)
-            .ok_or(AgeError::Crypto("payload counter overflow"))?;
-    }
-}
-
-fn decrypt_chunk(
-    cipher: &ChaCha20Poly1305,
-    ciphertext: &[u8],
-    counter: u64,
-    is_final: bool,
-    chunk_nonce: &mut [u8; 12],
-) -> Result<Option<Vec<u8>>> {
-    build_chunk_nonce(counter, is_final, chunk_nonce);
-    let nonce = Nonce::try_from(&chunk_nonce[..])
-        .map_err(|_| AgeError::Crypto("ChaCha20-Poly1305 nonce length"))?;
-    Ok(cipher.decrypt(&nonce, ciphertext).ok())
-}
-
-fn reject_trailing_data(input: &mut impl Read) -> Result<()> {
-    if read_one(input)?.is_some() {
-        return Err(AgeError::InvalidFormat("trailing data after payload"));
-    }
+    let mut reader = AgeEncryptReader::from_payload_key(input, &payload_key[..])?;
+    io::copy(&mut reader, output)?;
     Ok(())
-}
-
-fn read_one(input: &mut impl Read) -> Result<Option<u8>> {
-    let mut byte = [0u8; 1];
-    loop {
-        match input.read(&mut byte) {
-            Ok(0) => return Ok(None),
-            Ok(1) => return Ok(Some(byte[0])),
-            Ok(_) => return Err(AgeError::InvalidFormat("reader returned too much data")),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(AgeError::Io(error)),
-        }
-    }
-}
-
-fn build_chunk_nonce(counter: u64, is_final: bool, nonce: &mut [u8; 12]) {
-    nonce.fill(0);
-    nonce[3..11].copy_from_slice(&counter.to_be_bytes());
-    nonce[11] = u8::from(is_final);
-}
-
-fn read_chunk(input: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
-    let mut offset = 0usize;
-    while offset < buffer.len() {
-        match input.read(&mut buffer[offset..]) {
-            Ok(0) => break,
-            Ok(read) => {
-                if read > buffer.len().saturating_sub(offset) {
-                    return Err(AgeError::InvalidFormat("reader returned too much data"));
-                }
-                offset = offset
-                    .checked_add(read)
-                    .ok_or(AgeError::LimitExceeded("input is too large"))?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(AgeError::Io(error)),
-        }
-    }
-    Ok(offset)
-}
-
-fn read_at_most(input: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
-    let mut offset = 0usize;
-    while offset < buffer.len() {
-        match input.read(&mut buffer[offset..]) {
-            Ok(0) => break,
-            Ok(read) => {
-                if read > buffer.len().saturating_sub(offset) {
-                    return Err(AgeError::InvalidFormat("reader returned too much data"));
-                }
-                offset = offset
-                    .checked_add(read)
-                    .ok_or(AgeError::LimitExceeded("input is too large"))?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(AgeError::Io(error)),
-        }
-    }
-    Ok(offset)
-}
-
-fn read_exact(input: &mut impl Read, buffer: &mut [u8]) -> Result<()> {
-    if read_at_most(input, buffer)? == buffer.len() {
-        Ok(())
-    } else {
-        Err(AgeError::Truncated)
-    }
-}
-
-#[allow(clippy::unnecessary_wraps)]
-fn maximum_binary_input(options: AgeReadOptions) -> Result<usize> {
-    Ok(maximum_binary_bytes(options))
 }
 
 fn read_bounded(input: &mut impl Read, maximum: usize) -> Result<Vec<u8>> {
@@ -1008,8 +791,7 @@ impl<W: Write> Write for ArmorWriter<'_, W> {
                 .checked_add(copied)
                 .ok_or_else(|| io::Error::other("armor input length overflow"))?;
             if self.pending_length == ARMOR_BINARY_LINE_LENGTH {
-                self.flush_pending()
-                    .map_err(|error| io::Error::other(error.to_string()))?;
+                self.flush_pending().map_err(age_error_into_io)?;
             }
         }
         Ok(bytes.len())
@@ -1033,7 +815,22 @@ mod tests {
     };
 
     use super::*;
-    use crate::crypto::hkdf_sha256;
+    use crate::{
+        codec::{STREAM_CHUNK_SIZE as CHUNK_SIZE, STREAM_TAG_LENGTH as TAG_LENGTH},
+        crypto::hkdf_sha256,
+        streaming::build_chunk_nonce,
+    };
+
+    fn decrypt_payload(
+        input: &mut impl Read,
+        output: &mut impl Write,
+        file_key: &[u8],
+        options: AgeReadOptions,
+    ) -> Result<()> {
+        let mut reader = AgeDecryptReader::from_file_key(input, file_key, options)?;
+        io::copy(&mut reader, output)?;
+        Ok(())
+    }
 
     fn encrypt_test_payload(plaintext: &[u8]) -> Vec<u8> {
         let mut output = Vec::new();

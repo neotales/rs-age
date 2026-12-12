@@ -1,13 +1,13 @@
 //! age's ML-KEM-768 + X25519 hybrid recipient implementation.
 //!
-//! The HPKE dependency and its XWing KEM live in ``; this
+//! HPKE supplies the non-contributory-point-rejecting XWing KEM; this
 //! module contains only the age-specific key encodings, domain label, and
 //! stanza shape.
 
 use {
     hpke::{
         Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305,
-        kdf::HkdfSha256, kem::XWing,
+        kdf::HkdfSha256, kem::XWingRejectNonContrib,
     },
     zeroize::Zeroizing,
 };
@@ -30,10 +30,10 @@ pub(crate) const HYBRID_ENCAPSULATED_KEY_LENGTH: usize = 1120;
 /// The age file-key ciphertext length: 16-byte key plus a 16-byte tag.
 pub(crate) const HYBRID_CIPHERTEXT_LENGTH: usize = 32;
 
-pub(crate) type HybridKem = XWing;
-pub(crate) type HybridPublicKey = <XWing as KemTrait>::PublicKey;
-pub(crate) type HybridPrivateKey = <XWing as KemTrait>::PrivateKey;
-pub(crate) type HybridEncapsulatedKey = <XWing as KemTrait>::EncappedKey;
+pub(crate) type HybridKem = XWingRejectNonContrib;
+pub(crate) type HybridPublicKey = <HybridKem as KemTrait>::PublicKey;
+pub(crate) type HybridPrivateKey = <HybridKem as KemTrait>::PrivateKey;
+pub(crate) type HybridEncapsulatedKey = <HybridKem as KemTrait>::EncappedKey;
 
 pub(crate) fn generate_keypair() -> Result<(HybridPrivateKey, HybridPublicKey)> {
     // The Go age implementation feeds 32 random bytes directly to the XWing
@@ -42,7 +42,7 @@ pub(crate) fn generate_keypair() -> Result<(HybridPrivateKey, HybridPublicKey)> 
     let seed = Zeroizing::new(random_array::<32>()?);
     let private_key = HybridPrivateKey::from_bytes(&seed[..])
         .map_err(|_| AgeError::Crypto("MLKEM768-X25519 key generation"))?;
-    let public_key = XWing::sk_to_pk(&private_key);
+    let public_key = HybridKem::sk_to_pk(&private_key);
     Ok((private_key, public_key))
 }
 
@@ -78,13 +78,12 @@ pub(crate) fn wrap(public_key: &HybridPublicKey, file_key: &[u8]) -> Result<Stan
         return Err(AgeError::InvalidKey("age file keys are 16 bytes"));
     }
 
-    let (encapsulated_key, mut context) =
-        hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, XWing>(
-            &OpModeS::Base,
-            public_key,
-            HYBRID_LABEL,
-        )
-        .map_err(|_| AgeError::Crypto("MLKEM768-X25519 HPKE sender"))?;
+    let (encapsulated_key, mut context) = hpke::setup_sender::<
+        ChaCha20Poly1305,
+        HkdfSha256,
+        HybridKem,
+    >(&OpModeS::Base, public_key, HYBRID_LABEL)
+    .map_err(|_| AgeError::Crypto("MLKEM768-X25519 HPKE sender"))?;
     let body = context
         .seal(file_key, &[])
         .map_err(|_| AgeError::Crypto("MLKEM768-X25519 encryption"))?;
@@ -124,7 +123,7 @@ pub(crate) fn unwrap(
     let encapsulated_key = HybridEncapsulatedKey::from_bytes(&encapsulated_key_bytes)
         .map_err(|_| AgeError::InvalidFormat("invalid mlkem768x25519 encapsulated key"))?;
 
-    let mut context = hpke::setup_receiver::<ChaCha20Poly1305, HkdfSha256, XWing>(
+    let mut context = hpke::setup_receiver::<ChaCha20Poly1305, HkdfSha256, HybridKem>(
         &OpModeR::Base,
         private_key,
         &encapsulated_key,

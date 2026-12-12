@@ -1,5 +1,7 @@
 //! Strict base64 and ASCII-armor codecs used by age.
 
+use std::io::{self, BufRead, BufReader, Read};
+
 use base64::{
     Engine as _, engine::general_purpose::STANDARD, engine::general_purpose::STANDARD_NO_PAD,
 };
@@ -21,10 +23,12 @@ pub(crate) const STREAM_TAG_LENGTH: usize = 16;
 
 const ARMOR_LINE_LENGTH: usize = 64;
 const ARMOR_MAX_WHITESPACE: usize = 1024;
+/// Maximum prefix needed to recognize an armor begin marker, including CRLF.
+pub(crate) const ARMOR_PROBE_BYTES: usize = ARMOR_MAX_WHITESPACE * 2 + AgeArmor::BEGIN.len() + 2;
 
 /// Returns the canonical, unpadded age base64 representation.
 pub(crate) fn encode_raw(bytes: &[u8]) -> String {
-    STANDARD.encode(bytes).trim_end_matches('=').to_owned()
+    STANDARD_NO_PAD.encode(bytes)
 }
 
 /// Decodes canonical, unpadded age base64.
@@ -35,13 +39,9 @@ pub(crate) fn decode_raw(value: &str) -> Result<Vec<u8>> {
     if value.len() % 4 == 1 {
         return Err(AgeError::InvalidFormat("invalid age base64 length"));
     }
-    let decoded = STANDARD_NO_PAD
+    STANDARD_NO_PAD
         .decode(value)
-        .map_err(|_| AgeError::InvalidFormat("invalid age base64"))?;
-    if encode_raw(&decoded) != value {
-        return Err(AgeError::InvalidFormat("non-canonical age base64"));
-    }
-    Ok(decoded)
+        .map_err(|_| AgeError::InvalidFormat("invalid age base64"))
 }
 
 /// Decodes standard base64, accepting either the padded or unpadded form.
@@ -131,100 +131,215 @@ impl AgeArmor {
             return Err(AgeError::LimitExceeded("armored input is too large"));
         }
 
-        // Go's armor reader accepts CRLF and removes one trailing carriage
-        // return from a line, including a final line without LF. Keep the raw
-        // segments so trailing-whitespace limits count CRLF bytes as Go does.
-        let mut lines = armored.split_inclusive('\n');
-        let mut leading_whitespace = 0usize;
-        loop {
-            let Some(segment) = lines.next() else {
-                return Err(AgeError::InvalidFormat("missing armor begin marker"));
-            };
-            let line = armor_line(segment)?;
-            if line == Self::BEGIN {
-                break;
-            }
-            if !is_ascii_whitespace_line(line) {
-                return Err(AgeError::InvalidFormat("invalid armor begin marker"));
-            }
-            leading_whitespace = leading_whitespace
-                .checked_add(line.len())
-                .and_then(|value| value.checked_add(1))
-                .ok_or(AgeError::LimitExceeded("too much leading armor whitespace"))?;
-            if leading_whitespace > ARMOR_MAX_WHITESPACE {
-                return Err(AgeError::LimitExceeded("too much leading armor whitespace"));
-            }
-        }
-
-        let mut binary = Vec::new();
-        let mut last_line_was_short = false;
-        loop {
-            let Some(segment) = lines.next() else {
-                return Err(AgeError::InvalidFormat("missing armor end marker"));
-            };
-            let line = armor_line(segment)?;
-            if line == Self::END {
-                break;
-            }
-            if last_line_was_short {
-                return Err(AgeError::InvalidFormat("data after final armor line"));
-            }
-            if line.is_empty()
-                || line.len() > ARMOR_LINE_LENGTH
-                || line.bytes().any(|byte| byte.is_ascii_whitespace())
-            {
-                return Err(AgeError::InvalidFormat("invalid armor line"));
-            }
-
-            let decoded = STANDARD
-                .decode(line.as_bytes())
-                .map_err(|_| AgeError::InvalidFormat("invalid armor base64"))?;
-            if STANDARD.encode(&decoded) != line || decoded.len() > ARMOR_LINE_LENGTH / 4 * 3 {
-                return Err(AgeError::InvalidFormat("non-canonical armor base64"));
-            }
-            binary.extend_from_slice(&decoded);
-            last_line_was_short = decoded.len() < ARMOR_LINE_LENGTH / 4 * 3;
-        }
-
-        let trailer = lines.collect::<String>();
-        validate_trailing_whitespace(&trailer)?;
-        if binary.len() > maximum_binary_bytes(options) {
-            return Err(AgeError::LimitExceeded("armored binary is too large"));
-        }
+        let capacity = (armored.len() / 4 * 3)
+            .min(maximum_binary_bytes(options))
+            .min(1024 * 1024);
+        let mut binary = Vec::with_capacity(capacity);
+        AgeArmorReader::with_limit(armored.as_bytes(), maximum_binary_bytes(options))
+            .read_to_end(&mut binary)?;
         Ok(binary)
     }
 }
 
-fn armor_line(segment: &str) -> Result<&str> {
-    let line = segment.strip_suffix('\n').unwrap_or(segment);
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    if line.contains('\r') {
-        return Err(AgeError::InvalidFormat("invalid armor line endings"));
-    }
-    Ok(line)
+/// Incrementally decodes a strict ASCII-armored age file.
+///
+/// Compose this reader with [`crate::AgeDecryptReader`] to decrypt armor without
+/// buffering the entire input. Read through EOF to validate the closing marker
+/// and trailer. Malformed armor returns an I/O error containing an [`AgeError`].
+pub struct AgeArmorReader<R> {
+    input: BufReader<R>,
+    decoded: [u8; 48],
+    pending: std::ops::Range<usize>,
+    remaining: usize,
+    started: bool,
+    done: bool,
+    trailer_error: Option<AgeError>,
+    failed: bool,
 }
 
-fn is_ascii_whitespace_line(line: &str) -> bool {
-    line.bytes().all(|byte| byte.is_ascii_whitespace())
+impl<R> std::fmt::Debug for AgeArmorReader<R> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgeArmorReader")
+            .field("started", &self.started)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
 }
 
-fn validate_trailing_whitespace(trailer: &str) -> Result<()> {
-    let bytes = trailer.as_bytes();
-    let inspected = bytes.len().min(ARMOR_MAX_WHITESPACE);
-    if bytes
-        .get(..inspected)
-        .unwrap_or_default()
-        .iter()
-        .any(|byte| !byte.is_ascii_whitespace())
-    {
-        return Err(AgeError::InvalidFormat("trailing data after armor"));
+impl<R: Read> AgeArmorReader<R> {
+    /// Wraps a source without reading it, using default limits.
+    pub fn new(input: R) -> Self {
+        Self::with_limit(input, maximum_binary_bytes(AgeReadOptions::default()))
     }
-    if bytes.len() >= ARMOR_MAX_WHITESPACE {
-        return Err(AgeError::LimitExceeded(
-            "too much trailing armor whitespace",
-        ));
+
+    /// Wraps a source without reading it, bounding the decoded size using `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgeError::InvalidFormat`] for invalid options.
+    pub fn new_with_options(input: R, options: AgeReadOptions) -> Result<Self> {
+        Ok(Self::with_limit(
+            input,
+            maximum_binary_bytes(options.validate()?),
+        ))
     }
-    Ok(())
+
+    fn with_limit(input: R, remaining: usize) -> Self {
+        Self {
+            input: BufReader::with_capacity(4096, input),
+            decoded: [0; 48],
+            pending: 0..0,
+            remaining,
+            started: false,
+            done: false,
+            trailer_error: None,
+            failed: false,
+        }
+    }
+
+    fn read_begin(&mut self) -> Result<()> {
+        let mut leading = 0;
+        let mut line = [0; ARMOR_MAX_WHITESPACE + 2];
+        loop {
+            let raw = read_armor_line(&mut self.input, &mut line)?;
+            let text = strip_line_ending(raw);
+            if text == AgeArmor::BEGIN.as_bytes() {
+                self.started = true;
+                return Ok(());
+            }
+            if !text.iter().copied().all(is_armor_whitespace) {
+                return Err(AgeError::InvalidFormat("invalid armor begin marker"));
+            }
+            leading += text.len() + 1;
+            if leading > ARMOR_MAX_WHITESPACE {
+                return Err(AgeError::LimitExceeded("too much leading armor whitespace"));
+            }
+        }
+    }
+
+    fn load_line(&mut self) -> Result<()> {
+        if !self.started {
+            self.read_begin()?;
+        }
+        let mut line = [0; ARMOR_LINE_LENGTH + 2];
+        let text = strip_line_ending(read_armor_line(&mut self.input, &mut line)?);
+        if text == AgeArmor::END.as_bytes() {
+            self.done = true;
+            return verify_trailer(&mut self.input);
+        }
+        if text.is_empty() || text.len() > ARMOR_LINE_LENGTH {
+            return Err(AgeError::InvalidFormat("invalid armor line"));
+        }
+        // STANDARD requires canonical padding and rejects nonzero trailing bits.
+        let count = STANDARD
+            .decode_slice(text, &mut self.decoded)
+            .map_err(|_| AgeError::InvalidFormat("invalid armor base64"))?;
+        self.remaining = self
+            .remaining
+            .checked_sub(count)
+            .ok_or(AgeError::LimitExceeded("armored binary is too large"))?;
+        if count < self.decoded.len() {
+            let footer = strip_line_ending(read_armor_line(&mut self.input, &mut line)?);
+            if footer != AgeArmor::END.as_bytes() {
+                return Err(AgeError::InvalidFormat("invalid armor end marker"));
+            }
+            self.done = true;
+            self.trailer_error = verify_trailer(&mut self.input).err();
+        }
+        self.pending = 0..count;
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for AgeArmorReader<R> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        if self.failed {
+            return Err(crate::streaming::age_error_into_io(
+                AgeError::InvalidFormat("armor reader previously failed"),
+            ));
+        }
+        if self.pending.is_empty() {
+            if let Some(error) = self.trailer_error.take() {
+                self.failed = true;
+                return Err(crate::streaming::age_error_into_io(error));
+            }
+            if self.done {
+                return Ok(0);
+            }
+            if let Err(error) = self.load_line() {
+                self.failed = true;
+                return Err(crate::streaming::age_error_into_io(error));
+            }
+        }
+        let count = output.len().min(self.pending.len());
+        let start = self.pending.start;
+        output[..count].copy_from_slice(&self.decoded[start..start + count]);
+        self.pending.start += count;
+        Ok(count)
+    }
+}
+
+fn read_armor_line<'a>(input: &mut impl BufRead, line: &'a mut [u8]) -> Result<&'a [u8]> {
+    let mut written = 0;
+    while written < line.len() {
+        let data = match input.fill_buf() {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if data.is_empty() {
+            if written == 0 {
+                return Err(AgeError::InvalidFormat("unexpected end of armor"));
+            }
+            return Ok(&line[..written]);
+        }
+        let data = &data[..data.len().min(line.len() - written)];
+        let newline = data.iter().position(|byte| *byte == b'\n');
+        let count = newline.map_or(data.len(), |index| index + 1);
+        line[written..written + count].copy_from_slice(&data[..count]);
+        input.consume(count);
+        written += count;
+        if newline.is_some() {
+            return Ok(&line[..written]);
+        }
+    }
+    Err(AgeError::InvalidFormat("armor line is too long"))
+}
+
+fn strip_line_ending(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn verify_trailer(input: &mut impl BufRead) -> Result<()> {
+    let mut remaining = ARMOR_MAX_WHITESPACE;
+    while remaining > 0 {
+        let data = match input.fill_buf() {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if data.is_empty() {
+            return Ok(());
+        }
+        let count = data.len().min(remaining);
+        if !data[..count].iter().copied().all(is_armor_whitespace) {
+            return Err(AgeError::InvalidFormat("trailing data after armor"));
+        }
+        input.consume(count);
+        remaining -= count;
+    }
+    Err(AgeError::LimitExceeded(
+        "too much trailing armor whitespace",
+    ))
+}
+
+fn is_armor_whitespace(byte: u8) -> bool {
+    byte == b' ' || (b'\t'..=b'\r').contains(&byte)
 }
 
 /// Returns whether bytes begin an age armor block, allowing the same bounded
@@ -233,8 +348,12 @@ pub(crate) fn starts_with_begin_marker(bytes: &[u8]) -> bool {
     let begin = AgeArmor::BEGIN.as_bytes();
     let mut offset = 0usize;
     let mut removed = 0usize;
-    while offset < bytes.len() {
-        let Some(relative_end) = bytes[offset..].iter().position(|byte| *byte == b'\n') else {
+    let scan_limit = ARMOR_PROBE_BYTES;
+    while offset < bytes.len() && offset < scan_limit {
+        let Some(relative_end) = bytes[offset..bytes.len().min(scan_limit)]
+            .iter()
+            .position(|byte| *byte == b'\n')
+        else {
             let mut line_end = bytes.len();
             if line_end > offset && bytes[line_end - 1] == b'\r' {
                 line_end -= 1;
@@ -250,7 +369,7 @@ pub(crate) fn starts_with_begin_marker(bytes: &[u8]) -> bool {
         if line == begin {
             return true;
         }
-        if !line.iter().all(u8::is_ascii_whitespace) {
+        if !line.iter().copied().all(is_armor_whitespace) {
             return false;
         }
         removed = removed

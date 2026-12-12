@@ -250,23 +250,24 @@ fn append_bounded(output: &mut Vec<u8>, line: &[u8], newline: u8, limit: usize) 
 struct Cursor<'a> {
     input: &'a [u8],
     offset: usize,
-    max_line_length: usize,
+    max_header_bytes: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(input: &'a [u8], max_line_length: usize) -> Self {
+    fn new(input: &'a [u8], max_header_bytes: usize) -> Self {
         Self {
             input,
             offset: 0,
-            max_line_length,
+            max_header_bytes,
         }
     }
 
     fn read_line(&mut self) -> Result<Option<Vec<u8>>> {
         let start = self.offset;
+        let limit = self.input.len().min(self.max_header_bytes);
         let relative_end = self
             .input
-            .get(start..)
+            .get(start..limit)
             .ok_or(AgeError::InvalidHeader("invalid header cursor"))?
             .iter()
             .position(|value| *value == b'\n');
@@ -274,7 +275,10 @@ impl<'a> Cursor<'a> {
             if start == self.input.len() {
                 return Ok(None);
             }
-            return Err(AgeError::Truncated);
+            if limit == self.max_header_bytes {
+                return Err(AgeError::LimitExceeded("header is too large"));
+            }
+            return Err(AgeError::InvalidHeader("unterminated header line"));
         };
         let end = start
             .checked_add(relative_end)
@@ -283,9 +287,6 @@ impl<'a> Cursor<'a> {
             .input
             .get(start..end)
             .ok_or(AgeError::InvalidHeader("header line is out of range"))?;
-        if line.len() >= self.max_line_length {
-            return Err(AgeError::LimitExceeded("header line is too long"));
-        }
         if line.contains(&b'\r') {
             return Err(AgeError::InvalidHeader("header must use LF line endings"));
         }

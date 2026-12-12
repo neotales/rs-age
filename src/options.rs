@@ -9,6 +9,7 @@ use crate::error::{AgeError, Result};
 /// represents an unbounded limit, while callers that need a resource policy
 /// can set either field explicitly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct AgeReadOptions {
     /// Maximum number of bytes in the complete textual header, including the
     /// footer and its newline.
