@@ -14,12 +14,13 @@ use crate::{
     AgeArmor, AgeArmorReader, AgeDecryptReader, AgeEncryptReader, AgeIdentity, AgeReadOptions,
     AgeRecipient,
     codec::{
-        ARMOR_PROBE_BYTES, STREAM_NONCE_SIZE, maximum_armored_characters, starts_with_begin_marker,
+        ARMOR_PROBE_BYTES, STREAM_CHUNK_SIZE, STREAM_NONCE_SIZE, STREAM_TAG_LENGTH,
+        maximum_armored_characters, starts_with_begin_marker,
     },
     crypto::{hkdf_sha256, random_array},
     error::{AgeError, Result},
     header::{build_header, parse_header},
-    streaming::{age_error_into_io, unwrap_file_key, unwrap_with_identities},
+    streaming::{age_error_into_io, require_identities, unwrap_file_key, unwrap_with_identities},
 };
 
 const PAYLOAD_NONCE_LENGTH: usize = STREAM_NONCE_SIZE;
@@ -169,6 +170,7 @@ impl AgeFile {
         output_path: impl AsRef<Path>,
         identities: &[AgeIdentity],
     ) -> Result<()> {
+        require_identities(identities)?;
         let input_path = input_path.as_ref();
         let output_path = output_path.as_ref();
         ensure_distinct_paths(input_path, output_path)?;
@@ -223,6 +225,7 @@ impl AgeFile {
         header: &[u8],
         identities: &[AgeIdentity],
     ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        require_identities(identities)?;
         let (parsed, _) = parse_header(header, AgeReadOptions::default())?;
         unwrap_file_key(&parsed, identities)
     }
@@ -336,6 +339,7 @@ impl AgeFile {
         options: AgeReadOptions,
     ) -> Result<Vec<u8>> {
         let options = options.validate()?;
+        require_identities(identities)?;
         let binary = if starts_with_begin_marker(ciphertext) {
             let armored = std::str::from_utf8(ciphertext)
                 .map_err(|_| AgeError::InvalidFormat("armor is not UTF-8"))?;
@@ -376,6 +380,7 @@ impl AgeFile {
         options: AgeReadOptions,
     ) -> Result<Vec<u8>> {
         let options = options.validate()?;
+        require_identities(identities)?;
         let (header, payload_offset) = parse_header(ciphertext, options)?;
         let file_key = unwrap_with_identities(&header, identities.iter().map(Box::as_ref))?;
         decrypt_buffered_payload(&ciphertext[payload_offset..], &file_key, options)
@@ -402,6 +407,8 @@ impl AgeFile {
         identities: &[AgeIdentity],
         options: AgeReadOptions,
     ) -> Result<Vec<u8>> {
+        let options = options.validate()?;
+        require_identities(identities)?;
         let binary = AgeArmor::decode_with_options(armored, options)?;
         decrypt_binary(&binary, identities, options)
     }
@@ -484,6 +491,7 @@ impl AgeFile {
         options: AgeReadOptions,
     ) -> Result<()> {
         let options = options.validate()?;
+        require_identities(identities)?;
         let maximum = maximum_armored_characters(options);
         let bytes = read_bounded(input, maximum)?;
         let plaintext = Self::decrypt_with_options(&bytes, identities, options)?;
@@ -527,6 +535,7 @@ impl AgeFile {
         options: AgeReadOptions,
     ) -> Result<()> {
         let options = options.validate()?;
+        require_identities(identities)?;
         let maximum = maximum_armored_characters(options);
         let bytes = read_bounded(input, maximum)?;
         let armored = std::str::from_utf8(&bytes)
@@ -660,8 +669,15 @@ fn decrypt_buffered_payload(
     options: AgeReadOptions,
 ) -> Result<Vec<u8>> {
     let mut reader = AgeDecryptReader::from_file_key(payload, file_key, options)?;
-    let mut plaintext = Zeroizing::new(Vec::new());
-    reader.read_to_end(&mut plaintext)?;
+    let encrypted = payload.len() - PAYLOAD_NONCE_LENGTH;
+    let chunk_size = STREAM_CHUNK_SIZE + STREAM_TAG_LENGTH;
+    // Account for at most one tag in the short tail, even when it is malformed.
+    let tag_bytes = (encrypted / chunk_size) * STREAM_TAG_LENGTH
+        + (encrypted % chunk_size).min(STREAM_TAG_LENGTH);
+    let expected_plaintext = (encrypted - tag_bytes).min(options.max_payload_bytes);
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(expected_plaintext));
+    // Copy through EOF without asking the full Vec to grow for an EOF probe.
+    io::copy(&mut reader, &mut *plaintext)?;
     Ok(std::mem::take(&mut *plaintext))
 }
 

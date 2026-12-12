@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- Reject non-contributory X25519 inputs in hybrid XWing decapsulation through `hpke` 0.15.
+- Reject non-contributory X25519 inputs in hybrid XWing decapsulation through `hpke` 0.15.2.
 
 ### Added
 
@@ -19,7 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Mark extensible public types non-exhaustive. Construct `AgeReadOptions` and `ClientUi` through their constructors and builders, and include a fallback arm when matching non-exhaustive enums.
 - Reduce allocations and copies in ASCII armor and STREAM processing, including random-access chunk reads. Stream armored file decryption and reduce SSH RSA-2048 key import overhead.
 - Use VaelJS 0.0.0-alpha.15 for CI scripts. Lock dependency resolution in CI and release checks, and require warning-free rustdoc for releases.
 - Exclude repository-only CI and instructions from the published package while retaining the CCTV tests and fixtures.
@@ -31,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cancel and join the plugin wait timer when the operation ends, and notify only on a genuine timeout. Report missing plugin executables as `AgeError::MissingPlugin`.
 - Describe header inspection as unauthenticated syntax classification and document that streaming decryption must reach EOF before the entire payload is verified.
 - Prevent manual release dispatches from publishing, even when dispatched from a tag.
+
+### Migration
+
+- `AgeRecipient::wrap_with_labels` now returns `Vec<String>` labels instead of `Vec<&'static str>`. Update explicit type annotations and borrow labels with `String::as_str` where needed.
+- `AgeReadOptions`, `ClientUi`, `HeaderInspection`, `AgeIdentity`, `AgeRecipient`, `AgeError`, and `PostQuantumStatus` are now `#[non_exhaustive]`. Use the options and UI constructors and builders, obtain `HeaderInspection` from `AgeFile::inspect`, and include `..` in struct patterns and a fallback arm in enum matches.
 
 ## [0.0.0-alpha.7] - 2026-12-10
 

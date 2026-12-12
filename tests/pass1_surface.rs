@@ -10,10 +10,85 @@ use std::{
 use neotales_age::{
     AgeArmor, AgeArmorReader, AgeDecryptReader, AgeDecryptReaderAt, AgeEncryptReader,
     AgeEncryptWriter, AgeError, AgeFile, AgeIdentity, AgeReadOptions, AgeRecipient, Identity,
-    PostQuantumStatus, Recipient, Result, SshEd25519Key, Stanza,
+    PostQuantumStatus, ReaderAt, Recipient, Result, SshEd25519Key, Stanza,
 };
 
 const CHUNK: usize = 64 * 1024;
+
+#[test]
+fn empty_identities_are_rejected_without_reading_input() {
+    struct Unreadable;
+    impl Read for Unreadable {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("input must not be read without credentials")
+        }
+    }
+    impl ReaderAt for Unreadable {
+        fn read_at(&mut self, _: &mut [u8], _: u64) -> io::Result<usize> {
+            panic!("random-access input must not be read without credentials")
+        }
+    }
+
+    let mut output = Vec::new();
+    let missing = |error| {
+        assert!(matches!(
+            error,
+            AgeError::InvalidKey("at least one identity is required")
+        ));
+    };
+    missing(AgeDecryptReader::new(Unreadable, &[]).expect_err("missing credentials"));
+    missing(AgeDecryptReaderAt::new(Unreadable, CHUNK, &[]).expect_err("missing credentials"));
+    missing(
+        AgeFile::decrypt_reader(&mut Unreadable, &mut output, &[])
+            .expect_err("missing credentials"),
+    );
+    missing(
+        AgeFile::decrypt_reader_armored(&mut Unreadable, &mut output, &[])
+            .expect_err("missing credentials"),
+    );
+    missing(AgeFile::decrypt(b"", &[]).expect_err("missing credentials"));
+    missing(AgeFile::decrypt_armored("", &[]).expect_err("missing credentials"));
+    missing(AgeFile::decrypt_header(b"", &[]).expect_err("missing credentials"));
+    missing(AgeFile::decrypt_with_identities(b"", &[]).expect_err("missing credentials"));
+    assert_eq!(output, [] as [u8; 0]);
+
+    let invalid = AgeReadOptions::new().with_max_header_bytes(0);
+    assert!(matches!(
+        AgeDecryptReaderAt::new_with_options(Unreadable, CHUNK, &[], invalid),
+        Err(AgeError::InvalidFormat("read limits are too small"))
+    ));
+    assert!(matches!(
+        AgeDecryptReader::new_with_options(Unreadable, &[], invalid),
+        Err(AgeError::InvalidFormat("read limits are too small"))
+    ));
+}
+
+#[test]
+fn one_shot_decryption_presizes_the_plaintext() {
+    let identity = AgeIdentity::from_x25519_bytes([0x51; 32]);
+    let recipient = identity.recipient().expect("recipient");
+    let identities = std::slice::from_ref(&identity);
+    for size in [0, CHUNK - 1, CHUNK, CHUNK + 1, 1024 * 1024] {
+        let plaintext = vec![0x51; size];
+        let ciphertext =
+            AgeFile::encrypt(&plaintext, std::slice::from_ref(&recipient)).expect("encrypt");
+        let options = AgeReadOptions::new().with_max_payload_bytes(size);
+        let decrypted =
+            AgeFile::decrypt_with_options(&ciphertext, identities, options).expect("decrypt");
+        assert_eq!(decrypted, plaintext);
+        assert_eq!(decrypted.capacity(), size, "plaintext size {size}");
+        if size != 0 {
+            assert!(matches!(
+                AgeFile::decrypt_with_options(
+                    &ciphertext,
+                    identities,
+                    options.with_max_payload_bytes(size - 1)
+                ),
+                Err(AgeError::LimitExceeded(_))
+            ));
+        }
+    }
+}
 
 #[test]
 fn binary_and_armored_streams_verify_eof() {
@@ -78,6 +153,36 @@ fn random_access_reads_across_chunk_and_cache_boundaries() {
         );
         assert_eq!(output, plaintext[offset..offset + output.len()]);
     }
+}
+
+#[test]
+fn random_access_preserves_the_typed_chunk_failure_only_once() {
+    let identity = AgeIdentity::from_x25519_bytes([0x51; 32]);
+    let recipient = identity.recipient().expect("recipient");
+    let mut ciphertext = AgeFile::encrypt(&vec![0x51; CHUNK + 1], &[recipient]).expect("encrypt");
+    let header = AgeFile::extract_header(&ciphertext).expect("header");
+    ciphertext[header.len() + 16] ^= 1;
+    let mut reader = AgeDecryptReaderAt::from_slice(&ciphertext, &[identity]).expect("final chunk");
+    let mut output = [0; 1];
+    assert_eq!(
+        reader.read_at(&mut output, CHUNK + 1).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    let first = reader.read_at(&mut output, 0).unwrap_err();
+    assert!(matches!(
+        first
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<AgeError>()),
+        Some(AgeError::AuthenticationFailed)
+    ));
+    let repeated = reader.read_at(&mut output, CHUNK).unwrap_err();
+    assert_eq!(repeated.kind(), first.kind());
+    assert!(
+        repeated
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<AgeError>())
+            .is_none()
+    );
 }
 
 #[test]

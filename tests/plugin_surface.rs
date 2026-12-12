@@ -429,6 +429,114 @@ fn missing_plugin_retains_name_and_spawn_cause() {
     );
 }
 
+#[cfg(unix)]
+const WAIT_PLUGIN: &[u8] = br#"#!/bin/sh
+while IFS= read -r line && [ "$line" != '-> done' ]; do :; done
+IFS= read -r line || exit 1
+if [ -f delay ]; then
+    # Release the interaction only after the actual wait callback fires.
+    attempts=0
+    while [ ! -f notified ]; do
+        [ "$attempts" -lt 200 ] || exit 1
+        attempts=$((attempts + 1))
+        sleep 0.1
+    done
+fi
+printf '%s\n' '-> msg' 'aGVsbG8'
+IFS= read -r line && [ "$line" = '-> ok' ] || exit 1
+IFS= read -r line || exit 1
+printf '%s\n' '-> done' ''
+"#;
+
+#[cfg(unix)]
+#[test]
+fn client_wait_callback_only_fires_on_timeout() {
+    use std::{
+        env, fs,
+        os::unix::fs::PermissionsExt as _,
+        path::PathBuf,
+        process::{self, Command},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    const NAME: &str = "wait-fixture";
+    const CHILD: &str = "AGE_PLUGIN_WAIT_TEST_CHILD";
+    if env::var_os(CHILD).is_none() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let path =
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("wait-{}", process::id()));
+        fs::create_dir(&path).expect("create plugin fixture directory");
+        let scratch = Scratch(path.canonicalize().expect("absolute fixture directory"));
+        let plugin = scratch.0.join(format!("age-plugin-{NAME}"));
+        fs::write(&plugin, WAIT_PLUGIN).expect("write plugin fixture");
+        fs::set_permissions(plugin, fs::Permissions::from_mode(0o700))
+            .expect("make fixture executable");
+        let old_path = env::var_os("PATH").unwrap_or_default();
+        let path =
+            env::join_paths(std::iter::once(scratch.0.clone()).chain(env::split_paths(&old_path)))
+                .expect("fixture search path");
+        // Isolate PATH changes from other tests and threads in this process.
+        let output = Command::new(env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "client_wait_callback_only_fires_on_timeout",
+                "--nocapture",
+            ])
+            .current_dir(&scratch.0)
+            .env(CHILD, "1")
+            .env("TMPDIR", &scratch.0)
+            .env("PATH", path)
+            .output()
+            .expect("run isolated plugin test");
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    for delayed in [false, true] {
+        if delayed {
+            fs::write("delay", []).expect("enable delayed response");
+        }
+        let timers = Arc::new(AtomicUsize::new(0));
+        let messages = Arc::new(AtomicUsize::new(0));
+        let timer_count = Arc::clone(&timers);
+        let message_count = Arc::clone(&messages);
+        let ui = ClientUi::new()
+            .with_wait_callback(Arc::new(move |name| {
+                assert_eq!(name, NAME);
+                timer_count.fetch_add(1, Ordering::Relaxed);
+                fs::write("notified", []).expect("release delayed interaction");
+            }))
+            .with_display_message(Arc::new(move |name, message| {
+                assert_eq!((name, message), (NAME, "hello"));
+                message_count.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }));
+        let identity = PluginIdentity::without_data(NAME, ui).expect("fixture identity");
+        let result = Identity::unwrap(
+            &identity,
+            &[Stanza::new("fixture", [] as [&str; 0], Vec::new())],
+        )
+        .expect("plugin interaction");
+        assert!(result.is_none());
+        assert_eq!(messages.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            timers.load(Ordering::Relaxed),
+            usize::from(delayed),
+            "delayed={delayed}"
+        );
+    }
+}
+
 /// The factory aliases are the parameter types of the public builders, and the
 /// name a plugin registers under is what its recipient encodings carry.
 #[test]

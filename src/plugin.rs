@@ -966,9 +966,6 @@ fn handle_client_interaction(
     name: &str,
     stanza: &Stanza,
 ) -> Result<bool> {
-    if let Some(timer) = &ui.wait_timer {
-        timer(name);
-    }
     match stanza.r#type.as_str() {
         "msg" => {
             if let Some(callback) = &ui.display_message {

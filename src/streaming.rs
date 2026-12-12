@@ -163,6 +163,12 @@ impl ReaderAt for AgeSliceReaderAt<'_> {
 /// chunk, including an empty final chunk for an empty input. The underlying
 /// writer is owned by this value and is not closed by `finish`.
 ///
+/// The first chunk failure from [`Write::write`] wraps a typed [`AgeError`]
+/// in [`io::Error`]; downcast it via [`io::Error::get_ref`]. `finish` returns
+/// the first failure as `AgeError` directly, and `flush` forwards the sink's
+/// I/O error. Subsequent calls on a failed writer reconstruct an `io::Error`
+/// from the stored [`io::ErrorKind`], without the original cause.
+///
 /// [`Debug`](std::fmt::Debug) is hand-written and prints the progress counters
 /// and the number of plaintext bytes currently buffered, never the bytes
 /// themselves. `buffer` holds plaintext that has been handed to `write` and not
@@ -444,6 +450,11 @@ impl<W: Write> Drop for AgeEncryptWriter<W> {
 /// nonce are emitted first, followed by authenticated STREAM chunks. Input is
 /// read at most one chunk ahead so that the final-chunk flag is exact.
 ///
+/// The first streaming failure wraps a typed [`AgeError`] in [`io::Error`];
+/// downcast it via [`io::Error::get_ref`]. Subsequent nonempty reads on the
+/// failed reader reconstruct an `io::Error` from the stored [`io::ErrorKind`],
+/// without the original cause.
+///
 /// [`Debug`](std::fmt::Debug) is hand-written and prints how far through the
 /// header and the payload this value is, never the caller's plaintext and never
 /// the ciphertext. It does not require `R: Debug`, so a caller is not asked to
@@ -653,6 +664,11 @@ impl<R: Read> Read for AgeEncryptReader<R> {
 /// follow even an authenticated final chunk. Use [`AgeFile::decrypt`] if no
 /// plaintext may be observed on failure.
 ///
+/// The first streaming failure wraps a typed [`AgeError`] in [`io::Error`];
+/// downcast it via [`io::Error::get_ref`]. Subsequent nonempty reads on the
+/// failed reader reconstruct an `io::Error` from the stored [`io::ErrorKind`],
+/// without the original cause.
+///
 /// ```
 /// use std::io::Read;
 /// use neotales_age::{AgeDecryptReader, AgeFile, AgeIdentity};
@@ -719,6 +735,7 @@ impl<R: Read> AgeDecryptReader<R> {
         options: AgeReadOptions,
     ) -> Result<Self> {
         let options = options.validate()?;
+        require_identities(identities)?;
         let mut input = BufReader::with_capacity(4096, input);
         let (header, _) = read_stream_header(&mut input, options)?;
         let file_key = unwrap_file_key(&header, identities)?;
@@ -913,6 +930,12 @@ struct CachedChunk {
 /// plaintext ranges; each requested chunk is authenticated before its bytes
 /// are copied to the caller's buffer.
 ///
+/// The first failure to read or authenticate a chunk wraps a typed
+/// [`AgeError`] in [`io::Error`]; downcast it via [`io::Error::get_ref`].
+/// Subsequent reads reconstruct an `io::Error` from the stored
+/// [`io::ErrorKind`], without the original cause. Range errors do not
+/// put the reader into this failed state.
+///
 /// [`Debug`](std::fmt::Debug) is hand-written and prints the sizes and chunk
 /// count, which is what identifies a failing random-access read. `cache` holds
 /// an already-decrypted plaintext chunk, which a derived implementation would
@@ -927,6 +950,7 @@ pub struct AgeDecryptReaderAt<R> {
     chunks: u64,
     plaintext_size: u64,
     cache: CachedChunk,
+    failure: Option<io::ErrorKind>,
 }
 
 impl<R> std::fmt::Debug for AgeDecryptReaderAt<R> {
@@ -998,6 +1022,7 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
         S: TryInto<u64>,
     {
         let options = options.validate()?;
+        require_identities(identities)?;
         let encrypted_size = encrypted_size
             .try_into()
             .map_err(|_| AgeError::InvalidFormat("invalid encrypted size"))?;
@@ -1057,6 +1082,7 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
                 index: final_index,
                 data: final_chunk,
             },
+            failure: None,
         })
     }
 
@@ -1145,6 +1171,7 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
                 index: final_index,
                 data: final_chunk,
             },
+            failure: None,
         })
     }
 
@@ -1236,6 +1263,9 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
     where
         O: TryInto<u64>,
     {
+        if let Some(kind) = self.failure {
+            return Err(failed_stream(kind));
+        }
         let offset = offset.try_into().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1263,7 +1293,11 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
         while current < self.plaintext_size && copied < output.len() {
             let chunk_index = current / CHUNK_SIZE_U64;
             let plaintext_chunk_offset = current % CHUNK_SIZE_U64;
-            let plaintext = self.chunk(chunk_index)?;
+            if let Err(error) = self.load_chunk(chunk_index) {
+                self.failure = Some(error.kind());
+                return Err(error);
+            }
+            let plaintext = &self.cache.data;
             let available = plaintext
                 .len()
                 .checked_sub(usize::try_from(plaintext_chunk_offset).map_err(|_| {
@@ -1298,9 +1332,9 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
         }
     }
 
-    fn chunk(&mut self, index: u64) -> io::Result<&[u8]> {
+    fn load_chunk(&mut self, index: u64) -> io::Result<()> {
         if self.cache.index == index {
-            return Ok(&self.cache.data);
+            return Ok(());
         }
         let encrypted_offset = index
             .checked_mul(ENCRYPTED_CHUNK_SIZE_U64)
@@ -1334,7 +1368,7 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
             index,
             data: encrypted,
         };
-        Ok(&self.cache.data)
+        Ok(())
     }
 }
 
@@ -1700,6 +1734,14 @@ fn read_header_at<R: ReaderAt>(
     };
     let (header, size) = read_stream_header(&mut BufReader::with_capacity(4096, source), options)?;
     Ok((header, size as u64))
+}
+
+/// Rejects missing decryption credentials before inspecting the source.
+pub(crate) fn require_identities<T>(identities: &[T]) -> Result<()> {
+    if identities.is_empty() {
+        return Err(AgeError::InvalidKey("at least one identity is required"));
+    }
+    Ok(())
 }
 
 pub(crate) fn unwrap_file_key(

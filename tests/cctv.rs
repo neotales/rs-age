@@ -86,6 +86,15 @@ impl<'a> Vector<'a> {
             }
         }
         let expected = expected.expect("expected outcome");
+        if identities.is_empty() {
+            // The empty and armor_empty vectors test parsing, not the API's
+            // credential precondition. Give both lanes an unrelated key.
+            assert!(matches!(
+                expected,
+                Outcome::HeaderFailure | Outcome::ArmorFailure
+            ));
+            identities.push(AgeIdentity::from_x25519_bytes([0x5a; 32]));
+        }
         assert_eq!(
             hash.is_some(),
             matches!(expected, Outcome::Success | Outcome::PayloadFailure)
