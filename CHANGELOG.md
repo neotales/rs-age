@@ -5,15 +5,15 @@ All notable changes to `neotales-age` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0] - 2026-12-12
 
 ### Security
 
-- Reject non-contributory X25519 inputs in hybrid XWing decapsulation through `hpke` 0.15.2.
+- Reject non-contributory X25519 inputs in hybrid decapsulation with `XWingRejectNonContrib` from `hpke` 0.15.2 or later.
 
 ### Added
 
-- Run all 147 official C2SP CCTV age vectors through the buffered and streaming readers.
+- Run all 147 official C2SP CCTV age vectors through both the buffered and streaming readers, with and without `ssh`.
 - Add `AgeArmorReader` for incremental ASCII armor decoding with bounded memory.
 - Test bidirectional interoperability in CI against checksum-pinned Go age v1.4.0, covering default PQ keys, classic X25519, ASCII armor, and scrypt passphrases.
 - Add the default-enabled `ssh` feature. Use `default-features = false` to omit SSH/RSA/OpenSSH dependencies. CI and release checks cover both configurations. The SSH build uses only the `openssh-bcrypt` feature of `neotales-x509` 0.1.0.
@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Reduce allocations and copies in ASCII armor and STREAM processing, including random-access chunk reads. Stream armored file decryption and reduce SSH RSA-2048 key import overhead.
+- Reduce allocations and copies in ASCII armor and STREAM processing, including random-access chunk reads. Stream armored file decryption, preallocate one-shot decryption output without growing it for the EOF check, and reduce SSH RSA-2048 key import overhead.
 - Use VaelJS 0.0.0-alpha.15 for CI scripts. Lock dependency resolution in CI and release checks, and require warning-free rustdoc for releases.
 - Exclude repository-only CI and instructions from the published package while retaining the CCTV tests and fixtures.
 - Update the README with runnable streaming and passphrase examples, compatibility notes, live badges, and a licence link that works on docs.rs.
@@ -31,10 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Enforce the sole-recipient rule for scrypt across concrete and dynamic encryption APIs. Validate read options on the dynamic decryption path.
 - Cancel and join the plugin wait timer when the operation ends, and notify only on a genuine timeout. Report missing plugin executables as `AgeError::MissingPlugin`.
+- Keep `AgeDecryptReaderAt` retryable after transient source errors (`Interrupted`, `WouldBlock`, and `TimedOut`). Terminal chunk failures, including authentication errors, still latch.
 - Describe header inspection as unauthenticated syntax classification and document that streaming decryption must reach EOF before the entire payload is verified.
 - Prevent manual release dispatches from publishing, even when dispatched from a tag.
 
-### Migration
+### Breaking changes and migration
+
+This release breaks Rust API compatibility with `0.0.0-alpha.7`. Classic encryption constructors remain available for interoperability (Q1), identities and recipients are opaque (Q2), SSH remains enabled by default but can be opted out (Q3), and redundant alpha aliases have been removed (Q4).
 
 - `AgeRecipient::wrap_with_labels` now returns `Vec<String>` labels instead of `Vec<&'static str>`. Update explicit type annotations and borrow labels with `String::as_str` where needed.
 - `AgeReadOptions`, `ClientUi`, `HeaderInspection`, `AgeError`, and `PostQuantumStatus` are now `#[non_exhaustive]`. Use the options and UI constructors and builders, obtain `HeaderInspection` from `AgeFile::inspect`, and include `..` in struct patterns and a fallback arm in enum matches.

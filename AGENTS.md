@@ -30,8 +30,8 @@ The `ssh` feature is enabled by default. Consumers can set
   util-linux `script`. Missing tools fail the test.
 - Use VaelJS `0.0.0-alpha.15` to run `.github/scripts/check-action-pins.vts`,
   `check-msrv.vts`, and `print-package-version.vts`. Run
-  `TAG=v0.0.0-alpha.7 vjs .github/scripts/check-tag-version.vts` (exit 0)
-  and `TAG=v0.1.0 vjs .github/scripts/check-tag-version.vts` (exit 1).
+  `TAG=v0.1.0 vjs .github/scripts/check-tag-version.vts` (exit 0)
+  and `TAG=v0.1.1 vjs .github/scripts/check-tag-version.vts` (exit 1).
   Run `manifest.vts` and `toml.vts` directly to check module loading. The version
   scripts exercise both helpers against the manifest.
 
