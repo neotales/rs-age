@@ -49,6 +49,7 @@ pub(crate) fn decode_raw(value: &str) -> Result<Vec<u8>> {
 /// Padding, when present, must be the canonical trailing padding. This is
 /// retained for the SSH wire formats, which are separate from the age header
 /// grammar. Header MACs use [`decode_raw`] instead.
+#[cfg(feature = "ssh")]
 pub(crate) fn decode_standard_or_raw(value: &str) -> Result<Vec<u8>> {
     if value.contains('=') {
         if !value.len().is_multiple_of(4) || !value.ends_with('=') {

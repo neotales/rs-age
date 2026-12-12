@@ -35,6 +35,7 @@ pub enum AgeError {
     /// A cryptographic primitive rejected valid-looking input.
     Crypto(&'static str),
     /// An SSH private key needs a passphrase and contains its public key.
+    #[cfg(feature = "ssh")]
     PassphraseMissing {
         /// The embedded public key in `authorized_keys` format.
         public_key: String,
@@ -97,6 +98,7 @@ impl fmt::Display for AgeError {
             Self::Crypto(message) => {
                 write!(formatter, "age cryptographic operation failed: {message}")
             }
+            #[cfg(feature = "ssh")]
             Self::PassphraseMissing { .. } => {
                 formatter.write_str("SSH private key is passphrase protected")
             }
@@ -140,6 +142,3 @@ pub type Result<T> = std::result::Result<T, AgeError>;
 
 /// A short alias for [`AgeError`].
 pub type Error = AgeError;
-
-/// A compatibility alias matching the exception-oriented API of the reference library.
-pub type AgeException = AgeError;

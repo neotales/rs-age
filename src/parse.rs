@@ -17,7 +17,8 @@ const LINE_LENGTH_LIMIT: usize = 1 << 16;
 /// # Errors
 ///
 /// Returns an error for an oversized input or line, a malformed secret key, or
-/// an input containing no secret keys.
+/// an input containing no secret keys. Without the `ssh` feature, an SSH
+/// private-key PEM marker returns [`AgeError::Unsupported`].
 pub fn parse_identities(input: &str) -> Result<Vec<AgeIdentity>> {
     check_input_limits(input)?;
     let mut identities = Vec::new();
@@ -28,11 +29,13 @@ pub fn parse_identities(input: &str) -> Result<Vec<AgeIdentity>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let identity =
-            AgeIdentity::from_private_key(line).map_err(|error| AgeError::InvalidIdentityLine {
+        let identity = AgeIdentity::from_private_key(line).map_err(|error| match error {
+            AgeError::Unsupported(_) => error,
+            _ => AgeError::InvalidIdentityLine {
                 line: line_number,
                 reason: identity_error_reason(&error),
-            })?;
+            },
+        })?;
         identities.push(identity);
     }
     if identities.is_empty() {
@@ -50,7 +53,8 @@ pub fn parse_identities(input: &str) -> Result<Vec<AgeIdentity>> {
 /// # Errors
 ///
 /// Returns an error for an oversized input or line, a malformed recipient, or
-/// an input containing no recipients.
+/// an input containing no recipients. Without the `ssh` feature, SSH Ed25519
+/// and RSA lines return [`AgeError::Unsupported`].
 pub fn parse_recipients(input: &str) -> Result<Vec<AgeRecipient>> {
     parse_recipients_with(input, |line| AgeRecipient::from_public_key(line))
 }
@@ -84,8 +88,10 @@ fn parse_recipients_with(
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let recipient =
-            parser(line).map_err(|_| AgeError::MalformedRecipientLine { line: line_number })?;
+        let recipient = parser(line).map_err(|error| match error {
+            AgeError::Unsupported(_) => error,
+            _ => AgeError::MalformedRecipientLine { line: line_number },
+        })?;
         recipients.push(recipient);
     }
     if recipients.is_empty() {

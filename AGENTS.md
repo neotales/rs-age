@@ -4,14 +4,21 @@ Single library crate. Public exports are in `src/lib.rs`, integration tests are
 in `tests/`, and fixture data is in `tests/data/`. CI and release helpers are
 in `.github/`. Use Rust `1.100.0` as pinned in `rust-toolchain.toml`.
 
+The `ssh` feature is enabled by default. Consumers can set
+`default-features = false` to drop SSH/RSA/OpenSSH dependencies.
+
 ## Verification gates
 
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked --all-targets --all-features -- -D warnings`
+- `cargo clippy --locked --all-targets --no-default-features -- -D warnings`
 - `cargo test --locked --all-targets --all-features` (includes `tests/cctv.rs`;
   run it alone with `cargo test --locked --test cctv`)
+- `cargo test --locked --all-targets --no-default-features`
 - `cargo test --locked --doc --all-features`
+- `cargo test --locked --doc --no-default-features`
 - `RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps`
+- `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-default-features --no-deps`
 - `cargo deny --locked check`
 - `cargo audit`
 - `cargo publish --dry-run --locked --allow-dirty` before commit, then

@@ -1,4 +1,6 @@
 //! Official age CCTV corpus, run independently through the buffered and STREAM APIs.
+//!
+//! This revision has no SSH vectors, so both feature sets run the entire corpus.
 
 use std::{
     cell::Cell,

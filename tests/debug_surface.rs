@@ -43,8 +43,10 @@ use std::{
 use neotales_age::{
     AgeArmor, AgeDecryptReader, AgeDecryptReaderAt, AgeEncryptReader, AgeEncryptWriter, AgeFile,
     AgeIdentity, AgeKey, AgeRecipient, AgeSliceReaderAt, ClientUi, Error, Plugin, Recipient,
-    RecipientFactory, SshEd25519Key, SshRsaKey, bech32,
+    RecipientFactory, bech32,
 };
+#[cfg(feature = "ssh")]
+use neotales_age::{SshEd25519Key, SshRsaKey};
 
 /// A passphrase-shaped string that must never appear in any `Debug` output.
 const CANARY: &str = "canary-plaintext-2f8a41c6-do-not-log-me";
@@ -114,6 +116,11 @@ fn assert_no_bytes(output: &str, text: Option<&str>, secret: &[u8]) {
 fn stateless_types_print_only_their_name() {
     assert_eq!(format!("{AgeFile:?}"), "AgeFile");
     assert_eq!(format!("{AgeArmor:?}"), "AgeArmor");
+}
+
+#[cfg(feature = "ssh")]
+#[test]
+fn stateless_ssh_types_print_only_their_name() {
     assert_eq!(format!("{SshRsaKey:?}"), "SshRsaKey");
     assert_eq!(format!("{SshEd25519Key:?}"), "SshEd25519Key");
 }

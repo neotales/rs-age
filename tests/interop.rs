@@ -75,7 +75,6 @@ fn run(command: &mut Command, operation: &str) -> Vec<u8> {
     output.stdout
 }
 
-#[allow(deprecated)] // The classic key generator is needed for the compatibility test.
 fn key_interop(case: &str, pq: bool, armor: bool) {
     let scratch = Scratch::new(case);
     let public_prefix = if pq { "age1pq1" } else { "age1" };

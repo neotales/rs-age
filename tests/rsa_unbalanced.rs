@@ -1,9 +1,8 @@
 //! Public API coverage for intentionally unbalanced, non-secret RSA fixtures.
 
-#![allow(deprecated)]
+#![cfg(feature = "ssh")]
 
-use neotales_age::{AgeError, AgeFile, AgeIdentity, AgeRecipient};
-use zeroize::Zeroizing;
+use neotales_age::{AgeError, AgeFile, AgeIdentity, AgeRecipient, Zeroizing};
 
 const PRIVATE_PKCS1: &str = include_str!("data/rsa-unbalanced-pkcs1.pem");
 const PRIVATE_PKCS8: &str = include_str!("data/rsa-unbalanced-pkcs8.pem");

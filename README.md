@@ -14,6 +14,11 @@ By [x0craft](https://github.com/x0craft).
 cargo add neotales-age
 ```
 
+The default `ssh` feature enables SSH Ed25519 and RSA keys, including OpenSSH
+private-key import. Set `default-features = false` in `Cargo.toml` (or use
+`cargo add neotales-age --no-default-features`) to drop SSH/RSA/OpenSSH dependencies.
+Header inspection still recognizes SSH stanzas by name.
+
 ## What you can do 🔐
 
 **Encrypt to one or more post-quantum keys.** `AgeKey::generate()` creates an
@@ -116,7 +121,12 @@ recipients are encryption-only in this crate and emit TagV2 stanzas.
 **Use plugins or existing SSH identities.** `PluginRecipient` and
 `PluginIdentity` delegate to age plugins. `AgeIdentity::from_ssh_private_key`
 reads OpenSSH Ed25519 and RSA identities. SSH encryption via
-`AgeRecipient::from_ssh_public_key` is deprecated and retained for compatibility.
+`AgeRecipient::from_ssh_public_key` and SSH identity import both require the
+default `ssh` feature.
+
+Classic (non-post-quantum) encryption with X25519, tagged P-256, or SSH keys is
+supported for interoperability today and is planned for deprecation in a future
+release. Prefer post-quantum recipients for new data.
 
 The crate forbids unsafe Rust in its own source. This does not apply to dependencies.
 

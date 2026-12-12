@@ -2,23 +2,16 @@
 
 #![allow(clippy::explicit_auto_deref)]
 
-use std::{
-    fmt,
-    sync::{Arc, Mutex, MutexGuard},
-};
+use std::fmt;
 
-use {
-    rsa::{PrivateKey as RsaPrivateKey, traits::PublicKeyParts},
-    zeroize::{Zeroize, Zeroizing},
-};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     bech32,
     codec::decode_raw,
     crypto::{
-        FILE_KEY_LENGTH, SSH_ED25519_LABEL, X25519_LABEL, aead_decrypt, derive_scrypt_key,
-        hkdf_sha256, public_key_fingerprint, rsa_oaep_decrypt, ssh_fingerprint, x25519_base,
-        x25519_shared,
+        FILE_KEY_LENGTH, X25519_LABEL, aead_decrypt, derive_scrypt_key, hkdf_sha256,
+        public_key_fingerprint, x25519_base, x25519_shared,
     },
     error::{AgeError, Result},
     header::Stanza,
@@ -27,7 +20,16 @@ use crate::{
         AgeRecipient, DEFAULT_MAX_SCRYPT_WORK_FACTOR, MAX_SCRYPT_WORK_FACTOR,
         MIN_SCRYPT_WORK_FACTOR,
     },
-    ssh::{self, OpenSshPrivateKey},
+};
+
+#[cfg(feature = "ssh")]
+use {
+    crate::{
+        crypto::{SSH_ED25519_LABEL, rsa_oaep_decrypt, ssh_fingerprint},
+        ssh::{self, OpenSshPrivateKey, SshRsaPublicKey},
+    },
+    rsa::PrivateKey as RsaPrivateKey,
+    std::sync::{Arc, Mutex, MutexGuard},
 };
 
 /// An identity that can unwrap an age file key.
@@ -39,10 +41,13 @@ use crate::{
 /// passphrase, or the injected file key. A passphrase identity and an injected
 /// file key have no public half at all, so they print the algorithm alone
 /// rather than a fingerprint of a secret.
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
-#[non_exhaustive]
-pub enum AgeIdentity {
+pub struct AgeIdentity {
+    inner: IdentityInner,
+}
+
+#[derive(Clone)]
+enum IdentityInner {
     /// A native age X25519 identity.
     X25519 {
         /// The 32-byte X25519 secret scalar.
@@ -53,12 +58,7 @@ pub enum AgeIdentity {
     /// A pre-unwrapped file key obtained out of band.
     InjectedFileKey(Zeroizing<Vec<u8>>),
     /// A post-quantum ML-KEM-768 + X25519 hybrid identity.
-    Hybrid {
-        /// The HPKE XWing private key.
-        private_key: pq::HybridPrivateKey,
-        /// The corresponding HPKE XWing public key.
-        public_key: pq::HybridPublicKey,
-    },
+    Hybrid(Box<HybridIdentity>),
     /// A passphrase identity using scrypt.
     Scrypt {
         /// UTF-8 passphrase bytes.
@@ -67,6 +67,7 @@ pub enum AgeIdentity {
         max_work_factor: u32,
     },
     /// An SSH Ed25519 identity converted to X25519.
+    #[cfg(feature = "ssh")]
     SshEd25519 {
         /// The converted X25519 scalar.
         private_key: [u8; 32],
@@ -76,23 +77,33 @@ pub enum AgeIdentity {
         wire_key: Vec<u8>,
     },
     /// An SSH RSA identity.
-    SshRsa {
-        /// The RSA private key.
-        private_key: RsaPrivateKey,
-        /// The SSH wire public-key blob.
-        wire_key: Vec<u8>,
-    },
+    #[cfg(feature = "ssh")]
+    SshRsa(Box<SshRsaIdentity>),
     /// A passphrase-protected SSH identity whose key is decrypted lazily.
+    #[cfg(feature = "ssh")]
     EncryptedSsh {
         /// The recipient derived from the supplied authorized-keys line.
         recipient: AgeRecipient,
         /// The encrypted PEM, wiped after the first successful decryption.
         pem: Arc<Mutex<Zeroizing<Vec<u8>>>>,
         /// The cached decrypted identity.
-        decrypted: Arc<Mutex<Option<Box<Self>>>>,
+        decrypted: Arc<Mutex<Option<AgeIdentity>>>,
         /// The callback used to obtain a passphrase when needed.
         passphrase_callback: Arc<dyn Fn() -> Result<Zeroizing<Vec<u8>>> + Send + Sync + 'static>,
     },
+}
+
+#[derive(Clone)]
+struct HybridIdentity {
+    private_key: pq::HybridPrivateKey,
+    public_key: pq::HybridPublicKey,
+}
+
+#[cfg(feature = "ssh")]
+#[derive(Clone)]
+struct SshRsaIdentity {
+    private_key: RsaPrivateKey,
+    wire_key: Vec<u8>,
 }
 
 impl fmt::Debug for AgeIdentity {
@@ -108,15 +119,12 @@ impl fmt::Debug for AgeIdentity {
 
 impl Drop for AgeIdentity {
     fn drop(&mut self) {
-        match self {
-            Self::X25519 { private_key, .. } | Self::SshEd25519 { private_key, .. } => {
-                private_key.zeroize();
-            }
-            Self::Scrypt { password, .. } => password.zeroize(),
-            Self::InjectedFileKey(_)
-            | Self::Hybrid { .. }
-            | Self::SshRsa { .. }
-            | Self::EncryptedSsh { .. } => {}
+        match &mut self.inner {
+            IdentityInner::X25519 { private_key, .. } => private_key.zeroize(),
+            #[cfg(feature = "ssh")]
+            IdentityInner::SshEd25519 { private_key, .. } => private_key.zeroize(),
+            IdentityInner::Scrypt { password, .. } => password.zeroize(),
+            _ => {}
         }
     }
 }
@@ -128,14 +136,34 @@ impl crate::Identity for AgeIdentity {
 }
 
 impl AgeIdentity {
+    fn with_inner(inner: IdentityInner) -> Self {
+        Self { inner }
+    }
+
     /// Parses a native age Bech32 secret key.
     ///
     /// # Errors
     ///
     /// Returns [`AgeError`] when the Bech32 value is invalid or does not
-    /// contain exactly 32 secret-key bytes.
+    /// contain exactly 32 secret-key bytes. Without the `ssh` feature, SSH
+    /// private-key PEM inputs return [`AgeError::Unsupported`].
     pub fn from_private_key(private_key: impl AsRef<str>) -> Result<Self> {
-        let (hrp, bytes) = bech32::decode(private_key.as_ref())?;
+        let private_key = private_key.as_ref();
+        #[cfg(not(feature = "ssh"))]
+        if [
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----",
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        ]
+        .iter()
+        .any(|marker| private_key.trim_start().starts_with(marker))
+        {
+            return Err(AgeError::Unsupported(
+                "SSH identities require the `ssh` feature",
+            ));
+        }
+        let (hrp, bytes) = bech32::decode(private_key)?;
         let bytes = Zeroizing::new(bytes);
         match hrp.as_str() {
             "AGE-SECRET-KEY-" => {
@@ -161,7 +189,7 @@ impl AgeIdentity {
     /// `AGE-SECRET-KEY-PQ-` HRP and contains a valid 32-byte XWing private key.
     pub fn from_hybrid_private_key(private_key: impl AsRef<str>) -> Result<Self> {
         let identity = Self::from_private_key(private_key)?;
-        if matches!(&identity, Self::Hybrid { .. }) {
+        if identity.is_hybrid() {
             Ok(identity)
         } else {
             Err(AgeError::InvalidKey("invalid age hybrid private key"))
@@ -177,10 +205,12 @@ impl AgeIdentity {
     pub fn from_hybrid_private_key_bytes(private_key: impl AsRef<[u8]>) -> Result<Self> {
         let private_key = pq::private_key_from_bytes(private_key.as_ref())?;
         let public_key = <pq::HybridKem as hpke::Kem>::sk_to_pk(&private_key);
-        Ok(Self::Hybrid {
-            private_key,
-            public_key,
-        })
+        Ok(Self::with_inner(IdentityInner::Hybrid(Box::new(
+            HybridIdentity {
+                private_key,
+                public_key,
+            },
+        ))))
     }
 
     /// Generates a post-quantum hybrid identity.
@@ -191,10 +221,12 @@ impl AgeIdentity {
     /// unavailable.
     pub fn generate_hybrid() -> Result<Self> {
         let (private_key, public_key) = pq::generate_keypair()?;
-        Ok(Self::Hybrid {
-            private_key,
-            public_key,
-        })
+        Ok(Self::with_inner(IdentityInner::Hybrid(Box::new(
+            HybridIdentity {
+                private_key,
+                public_key,
+            },
+        ))))
     }
 
     /// Returns this native identity's uppercase Bech32 private key.
@@ -203,13 +235,13 @@ impl AgeIdentity {
     ///
     /// Returns [`AgeError::Unsupported`] for passphrase and SSH identities.
     pub fn to_private_key(&self) -> Result<String> {
-        match self {
-            Self::X25519 { private_key, .. } => {
+        match &self.inner {
+            IdentityInner::X25519 { private_key, .. } => {
                 Ok(bech32::encode("age-secret-key-", private_key)?.to_ascii_uppercase())
             }
-            Self::Hybrid { private_key, .. } => Ok(bech32::encode(
+            IdentityInner::Hybrid(key) => Ok(bech32::encode(
                 "age-secret-key-pq-",
-                &pq::private_key_bytes(private_key),
+                &pq::private_key_bytes(&key.private_key),
             )?
             .to_ascii_uppercase()),
             _ => Err(AgeError::Unsupported(
@@ -229,32 +261,19 @@ impl AgeIdentity {
         if file_key.len() != crate::crypto::FILE_KEY_LENGTH {
             return Err(AgeError::InvalidKey("age file keys are 16 bytes"));
         }
-        Ok(Self::InjectedFileKey(Zeroizing::new(file_key.to_vec())))
+        Ok(Self::with_inner(IdentityInner::InjectedFileKey(
+            Zeroizing::new(file_key.to_vec()),
+        )))
     }
 
     /// Creates a native identity from raw X25519 bytes.
     #[must_use]
     pub fn from_x25519_bytes(private_key: [u8; 32]) -> Self {
         let public_key = x25519_base(&private_key);
-        Self::X25519 {
+        Self::with_inner(IdentityInner::X25519 {
             private_key,
             public_key,
-        }
-    }
-
-    /// Alias for [`AgeIdentity::from_private_key`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AgeError`] for an invalid Bech32 secret key.
-    pub fn from_secret_key(private_key: &str) -> Result<Self> {
-        Self::from_private_key(private_key)
-    }
-
-    /// Alias for [`AgeIdentity::from_x25519_bytes`].
-    #[must_use]
-    pub fn from_x25519(private_key: [u8; 32]) -> Self {
-        Self::from_x25519_bytes(private_key)
+        })
     }
 
     /// Creates a passphrase identity using the age scrypt stanza.
@@ -266,10 +285,10 @@ impl AgeIdentity {
         if passphrase.is_empty() {
             return Err(AgeError::EmptyPassphrase);
         }
-        Ok(Self::Scrypt {
+        Ok(Self::with_inner(IdentityInner::Scrypt {
             password: passphrase.as_bytes().to_vec(),
             max_work_factor: DEFAULT_MAX_SCRYPT_WORK_FACTOR,
-        })
+        }))
     }
 
     /// Sets the maximum scrypt work factor accepted by this identity.
@@ -283,8 +302,8 @@ impl AgeIdentity {
         if !(MIN_SCRYPT_WORK_FACTOR..=MAX_SCRYPT_WORK_FACTOR).contains(&log_n) {
             return Err(AgeError::InvalidWorkFactor);
         }
-        match &mut self {
-            Self::Scrypt {
+        match &mut self.inner {
+            IdentityInner::Scrypt {
                 max_work_factor, ..
             } => *max_work_factor = log_n,
             _ => {
@@ -305,6 +324,7 @@ impl AgeIdentity {
     ///
     /// Returns [`AgeError`] for malformed, encrypted, unsupported, or
     /// undersized private keys.
+    #[cfg(feature = "ssh")]
     pub fn from_ssh_private_key(private_key: impl AsRef<str>) -> Result<Self> {
         let private_key = private_key.as_ref();
         if private_key.contains("OPENSSH PRIVATE KEY") {
@@ -329,6 +349,7 @@ impl AgeIdentity {
     /// # Errors
     ///
     /// Returns [`AgeError`] when the public key or protected PEM is invalid.
+    #[cfg(feature = "ssh")]
     pub fn from_encrypted_ssh_private_key<F>(
         public_key_line: impl AsRef<str>,
         pem: impl AsRef<str>,
@@ -337,34 +358,14 @@ impl AgeIdentity {
     where
         F: Fn() -> Result<Zeroizing<Vec<u8>>> + Send + Sync + 'static,
     {
-        #[allow(deprecated)]
         let recipient = AgeRecipient::from_ssh_public_key(public_key_line)?;
         ssh::validate_encrypted_private_key(pem.as_ref().as_bytes())?;
-        Ok(Self::EncryptedSsh {
+        Ok(Self::with_inner(IdentityInner::EncryptedSsh {
             recipient,
             pem: Arc::new(Mutex::new(Zeroizing::new(pem.as_ref().as_bytes().to_vec()))),
             decrypted: Arc::new(Mutex::new(None)),
             passphrase_callback: Arc::new(passphrase_callback),
-        })
-    }
-
-    /// Creates an SSH RSA identity from an RSA private key.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AgeError::InvalidKey`] when the key is outside the SSH RSA
-    /// policy (including its modulus, exponent, or prime-factor bounds) or its
-    /// wire encoding cannot be represented.
-    pub fn from_ssh_rsa_private_key(private_key: &RsaPrivateKey) -> Result<Self> {
-        ssh::validate_ssh_rsa_private_key(private_key)?;
-        let wire_key = ssh::build_rsa_wire(
-            ssh::rsa_to_be(rsa::traits::PublicKeyParts::n(private_key).as_ref()).as_slice(),
-            ssh::rsa_to_be(rsa::traits::PublicKeyParts::e(private_key)).as_slice(),
-        );
-        Ok(Self::SshRsa {
-            private_key: private_key.clone(),
-            wire_key,
-        })
+        }))
     }
 
     /// Parses an unencrypted OpenSSH private key from bytes.
@@ -376,10 +377,12 @@ impl AgeIdentity {
     ///
     /// Returns [`AgeError`] for malformed, encrypted, unsupported, or
     /// undersized private keys.
+    #[cfg(feature = "ssh")]
     pub fn from_ssh_private_key_bytes(private_key: &[u8]) -> Result<Self> {
         Self::from_openssh_private_key(ssh::parse_openssh_private(private_key)?)
     }
 
+    #[cfg(feature = "ssh")]
     fn from_openssh_private_key(private_key: OpenSshPrivateKey) -> Result<Self> {
         match private_key {
             OpenSshPrivateKey::Ed25519 {
@@ -391,38 +394,41 @@ impl AgeIdentity {
                 let curve25519_public_key =
                     crate::curve25519::ed25519_public_to_x25519(&public_key)
                         .map_err(|_| AgeError::InvalidKey("invalid SSH Ed25519 public key"))?;
-                Ok(Self::SshEd25519 {
+                Ok(Self::with_inner(IdentityInner::SshEd25519 {
                     private_key: converted,
                     curve25519_public_key,
                     wire_key,
-                })
+                }))
             }
             OpenSshPrivateKey::Rsa {
                 private_key,
                 wire_key,
-            } => Ok(Self::SshRsa {
-                private_key,
-                wire_key,
-            }),
+            } => Ok(Self::with_inner(IdentityInner::SshRsa(Box::new(
+                SshRsaIdentity {
+                    private_key,
+                    wire_key,
+                },
+            )))),
         }
     }
 
+    #[cfg(feature = "ssh")]
     fn ssh_rsa_from_parts(private_key: RsaPrivateKey) -> Self {
         let wire_key = ssh::build_rsa_wire(
             ssh::rsa_to_be(rsa::traits::PublicKeyParts::n(&private_key).as_ref()).as_slice(),
             ssh::rsa_to_be(rsa::traits::PublicKeyParts::e(&private_key)).as_slice(),
         );
-        Self::SshRsa {
+        Self::with_inner(IdentityInner::SshRsa(Box::new(SshRsaIdentity {
             private_key,
             wire_key,
-        }
+        })))
     }
 
+    #[cfg(feature = "ssh")]
     fn matches_ssh_wire_key(&self, expected: &[u8]) -> bool {
-        match self {
-            Self::SshEd25519 { wire_key, .. } | Self::SshRsa { wire_key, .. } => {
-                wire_key == expected
-            }
+        match &self.inner {
+            IdentityInner::SshEd25519 { wire_key, .. } => wire_key == expected,
+            IdentityInner::SshRsa(key) => key.wire_key == expected,
             _ => false,
         }
     }
@@ -430,27 +436,37 @@ impl AgeIdentity {
     /// Returns whether this is a post-quantum hybrid identity.
     #[must_use]
     pub fn is_hybrid(&self) -> bool {
-        matches!(self, Self::Hybrid { .. })
+        matches!(self.inner, IdentityInner::Hybrid(_))
     }
 
     /// Returns whether this identity uses post-quantum-safe cryptography
     /// (`mlkem768x25519` or `scrypt`).
     #[must_use]
     pub fn is_post_quantum(&self) -> bool {
-        self.is_hybrid() || matches!(self, Self::Scrypt { .. })
+        self.is_hybrid() || matches!(self.inner, IdentityInner::Scrypt { .. })
+    }
+
+    pub(crate) fn is_native(&self) -> bool {
+        matches!(
+            self.inner,
+            IdentityInner::X25519 { .. } | IdentityInner::Hybrid(_) | IdentityInner::Scrypt { .. }
+        )
     }
 
     /// Returns the age identity type name.
     #[must_use]
     pub fn kind(&self) -> &'static str {
-        match self {
-            Self::X25519 { .. } => "X25519",
-            Self::InjectedFileKey(_) => "injected file key",
-            Self::Hybrid { .. } => "mlkem768x25519",
-            Self::Scrypt { .. } => "scrypt",
-            Self::SshEd25519 { .. } => "ssh-ed25519",
-            Self::SshRsa { .. } => "ssh-rsa",
-            Self::EncryptedSsh { .. } => "encrypted SSH",
+        match &self.inner {
+            IdentityInner::X25519 { .. } => "X25519",
+            IdentityInner::InjectedFileKey(_) => "injected file key",
+            IdentityInner::Hybrid(_) => "mlkem768x25519",
+            IdentityInner::Scrypt { .. } => "scrypt",
+            #[cfg(feature = "ssh")]
+            IdentityInner::SshEd25519 { .. } => "ssh-ed25519",
+            #[cfg(feature = "ssh")]
+            IdentityInner::SshRsa(_) => "ssh-rsa",
+            #[cfg(feature = "ssh")]
+            IdentityInner::EncryptedSsh { .. } => "encrypted SSH",
         }
     }
 
@@ -462,20 +478,22 @@ impl AgeIdentity {
     /// secret in every line that logged the value, and it would identify a
     /// passphrase by brute force.
     fn public_fingerprint(&self) -> Option<String> {
-        match self {
-            Self::X25519 { public_key, .. } => Some(public_key_fingerprint(&public_key[..])),
-            Self::Hybrid { public_key, .. } => {
-                Some(public_key_fingerprint(&pq::public_key_bytes(public_key)))
+        match &self.inner {
+            IdentityInner::X25519 { public_key, .. } => {
+                Some(public_key_fingerprint(&public_key[..]))
             }
-            Self::SshEd25519 { wire_key, .. } | Self::SshRsa { wire_key, .. } => {
-                Some(public_key_fingerprint(wire_key))
-            }
-            Self::EncryptedSsh { recipient, .. } => match recipient {
-                AgeRecipient::SshEd25519 { wire_key, .. }
-                | AgeRecipient::SshRsa { wire_key, .. } => Some(public_key_fingerprint(wire_key)),
-                _ => None,
-            },
-            Self::InjectedFileKey(_) | Self::Scrypt { .. } => None,
+            IdentityInner::Hybrid(key) => Some(public_key_fingerprint(&pq::public_key_bytes(
+                &key.public_key,
+            ))),
+            #[cfg(feature = "ssh")]
+            IdentityInner::SshEd25519 { wire_key, .. } => Some(public_key_fingerprint(wire_key)),
+            #[cfg(feature = "ssh")]
+            IdentityInner::SshRsa(key) => Some(public_key_fingerprint(&key.wire_key)),
+            #[cfg(feature = "ssh")]
+            IdentityInner::EncryptedSsh { recipient, .. } => recipient
+                .ssh_stanza_shape()
+                .map(|(wire_key, _, _)| public_key_fingerprint(wire_key)),
+            IdentityInner::InjectedFileKey(_) | IdentityInner::Scrypt { .. } => None,
         }
     }
 
@@ -486,34 +504,32 @@ impl AgeIdentity {
     ///
     /// Returns [`AgeError::Unsupported`] for passphrase identities.
     pub fn recipient(&self) -> Result<AgeRecipient> {
-        match self {
-            #[allow(deprecated)]
-            Self::X25519 { public_key, .. } => Ok(AgeRecipient::from_x25519_bytes(*public_key)),
-            Self::InjectedFileKey(_) => Err(AgeError::Unsupported(
+        match &self.inner {
+            IdentityInner::X25519 { public_key, .. } => {
+                Ok(AgeRecipient::from_x25519_bytes(*public_key))
+            }
+            IdentityInner::InjectedFileKey(_) => Err(AgeError::Unsupported(
                 "an injected file key does not expose a recipient",
             )),
-            Self::Hybrid { public_key, .. } => Ok(AgeRecipient::Hybrid {
-                public_key: public_key.clone(),
-            }),
-            Self::SshEd25519 {
+            IdentityInner::Hybrid(key) => Ok(AgeRecipient::from_hybrid_key(key.public_key.clone())),
+            #[cfg(feature = "ssh")]
+            IdentityInner::SshEd25519 {
                 curve25519_public_key,
                 wire_key,
                 ..
-            } => Ok(AgeRecipient::SshEd25519 {
-                curve25519_public_key: *curve25519_public_key,
-                wire_key: wire_key.clone(),
-            }),
-            Self::SshRsa {
-                private_key,
-                wire_key,
-            } => Ok(AgeRecipient::SshRsa {
-                public_key: private_key.to_public_key(),
-                wire_key: wire_key.clone(),
-            }),
-            Self::Scrypt { .. } => Err(AgeError::Unsupported(
+            } => Ok(AgeRecipient::from_ssh_ed25519_parts(
+                *curve25519_public_key,
+                wire_key.clone(),
+            )),
+            #[cfg(feature = "ssh")]
+            IdentityInner::SshRsa(key) => Ok(AgeRecipient::from_ssh_rsa_key(
+                SshRsaPublicKey::from_parts(key.private_key.to_public_key(), key.wire_key.clone()),
+            )),
+            IdentityInner::Scrypt { .. } => Err(AgeError::Unsupported(
                 "a passphrase identity does not expose a recipient work factor",
             )),
-            Self::EncryptedSsh { recipient, .. } => Ok(recipient.clone()),
+            #[cfg(feature = "ssh")]
+            IdentityInner::EncryptedSsh { recipient, .. } => Ok(recipient.clone()),
         }
     }
 
@@ -522,27 +538,27 @@ impl AgeIdentity {
         &self,
         stanzas: &[Stanza],
     ) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        match self {
-            Self::InjectedFileKey(file_key) => Ok(Some(Zeroizing::new(file_key.to_vec()))),
-            Self::X25519 {
+        match &self.inner {
+            IdentityInner::InjectedFileKey(file_key) => Ok(Some(Zeroizing::new(file_key.to_vec()))),
+            IdentityInner::X25519 {
                 private_key,
                 public_key,
             } => unwrap_x25519(private_key, public_key, stanzas),
-            Self::Hybrid { private_key, .. } => unwrap_hybrid(private_key, stanzas),
-            Self::Scrypt {
+            IdentityInner::Hybrid(key) => unwrap_hybrid(&key.private_key, stanzas),
+            IdentityInner::Scrypt {
                 password,
                 max_work_factor,
             } => unwrap_scrypt(password, *max_work_factor, stanzas),
-            Self::SshEd25519 {
+            #[cfg(feature = "ssh")]
+            IdentityInner::SshEd25519 {
                 private_key,
                 curve25519_public_key,
                 wire_key,
             } => unwrap_ssh_ed25519(private_key, curve25519_public_key, wire_key, stanzas),
-            Self::SshRsa {
-                private_key,
-                wire_key,
-            } => unwrap_ssh_rsa(private_key, wire_key, stanzas),
-            Self::EncryptedSsh {
+            #[cfg(feature = "ssh")]
+            IdentityInner::SshRsa(key) => unwrap_ssh_rsa(&key.private_key, &key.wire_key, stanzas),
+            #[cfg(feature = "ssh")]
+            IdentityInner::EncryptedSsh {
                 recipient,
                 pem,
                 decrypted,
@@ -645,6 +661,7 @@ fn unwrap_scrypt(
     Ok(None)
 }
 
+#[cfg(feature = "ssh")]
 fn unwrap_ssh_ed25519(
     private_key: &[u8; 32],
     public_key: &[u8; 32],
@@ -699,6 +716,7 @@ fn unwrap_ssh_ed25519(
     Ok(None)
 }
 
+#[cfg(feature = "ssh")]
 fn unwrap_ssh_rsa(
     private_key: &RsaPrivateKey,
     wire_key: &[u8],
@@ -724,29 +742,24 @@ fn unwrap_ssh_rsa(
     Ok(None)
 }
 
+#[cfg(feature = "ssh")]
 fn unwrap_encrypted_ssh(
     recipient: &AgeRecipient,
     pem: &Arc<Mutex<Zeroizing<Vec<u8>>>>,
-    decrypted: &Arc<Mutex<Option<Box<AgeIdentity>>>>,
+    decrypted: &Arc<Mutex<Option<AgeIdentity>>>,
     passphrase_callback: &Arc<dyn Fn() -> Result<Zeroizing<Vec<u8>>> + Send + Sync + 'static>,
     stanzas: &[Stanza],
 ) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let mut cache = lock(decrypted, "encrypted SSH identity cache lock poisoned")?;
-    if let Some(identity) = cache.as_deref() {
+    if let Some(identity) = cache.as_ref() {
         return identity.file_key_from_stanzas(stanzas);
     }
 
-    let (stanza_type, wire_key) = match recipient {
-        AgeRecipient::SshEd25519 { wire_key, .. } => ("ssh-ed25519", wire_key.as_slice()),
-        AgeRecipient::SshRsa { wire_key, .. } => ("ssh-rsa", wire_key.as_slice()),
-        _ => {
-            return Err(AgeError::InvalidKey(
-                "encrypted SSH identity has an invalid recipient",
-            ));
-        }
-    };
+    let (wire_key, expected_args, expected_body) = recipient.ssh_stanza_shape().ok_or(
+        AgeError::InvalidKey("encrypted SSH identity has an invalid recipient"),
+    )?;
+    let stanza_type = recipient.kind();
     let fingerprint = ssh_fingerprint(wire_key);
-    let expected_args = if stanza_type == "ssh-ed25519" { 2 } else { 1 };
     let mut matches = false;
     for stanza in stanzas {
         if stanza.r#type != stanza_type {
@@ -756,14 +769,6 @@ fn unwrap_encrypted_ssh(
             return Err(AgeError::InvalidFormat("invalid SSH recipient block"));
         }
         if stanza.args[0] == fingerprint {
-            let expected_body = if stanza_type == "ssh-ed25519" {
-                32
-            } else {
-                match recipient {
-                    AgeRecipient::SshRsa { public_key, .. } => public_key.size(),
-                    _ => unreachable!("recipient type was checked"),
-                }
-            };
             if stanza.body.len() != expected_body {
                 return Err(AgeError::InvalidFormat("invalid SSH recipient block"));
             }
@@ -788,13 +793,10 @@ fn unwrap_encrypted_ssh(
     }
 
     pem_guard.zeroize();
-    *cache = Some(Box::new(identity));
-    let identity = cache
-        .as_deref()
-        .ok_or(AgeError::Crypto("encrypted SSH identity cache is empty"))?;
-    identity.file_key_from_stanzas(stanzas)
+    cache.insert(identity).file_key_from_stanzas(stanzas)
 }
 
+#[cfg(feature = "ssh")]
 fn lock<'a, T>(mutex: &'a Mutex<T>, message: &'static str) -> Result<MutexGuard<'a, T>> {
     mutex.lock().map_err(|_| AgeError::Crypto(message))
 }

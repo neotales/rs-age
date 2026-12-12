@@ -210,15 +210,6 @@ impl<W: Write> AgeEncryptWriter<W> {
         Ok(Self::with_cipher(output, cipher))
     }
 
-    /// Alias for [`AgeEncryptWriter::new`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`AgeEncryptWriter::new`].
-    pub fn with_recipients(output: W, recipients: &[AgeRecipient]) -> Result<Self> {
-        Self::new(output, recipients)
-    }
-
     /// Creates a low-level STREAM encryptor from a 32-byte payload key.
     ///
     /// This constructor does not add an age header or payload nonce. Most
@@ -231,24 +222,6 @@ impl<W: Write> AgeEncryptWriter<W> {
     pub fn from_payload_key(output: W, payload_key: &[u8]) -> Result<Self> {
         let cipher = cipher_from_key(payload_key)?;
         Ok(Self::with_cipher(output, cipher))
-    }
-
-    /// Alias for [`AgeEncryptWriter::from_payload_key`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`AgeEncryptWriter::from_payload_key`].
-    pub fn from_key(output: W, payload_key: &[u8]) -> Result<Self> {
-        Self::from_payload_key(output, payload_key)
-    }
-
-    /// Alias for [`AgeEncryptWriter::from_payload_key`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`AgeEncryptWriter::from_payload_key`].
-    pub fn new_with_payload_key(output: W, payload_key: &[u8]) -> Result<Self> {
-        Self::from_payload_key(output, payload_key)
     }
 
     fn with_cipher(output: W, cipher: ChaCha20Poly1305) -> Self {
@@ -285,15 +258,6 @@ impl<W: Write> AgeEncryptWriter<W> {
         }
         self.finished = true;
         Ok(())
-    }
-
-    /// Alias for [`AgeEncryptWriter::finish`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`AgeEncryptWriter::finish`].
-    pub fn close(&mut self) -> Result<()> {
-        self.finish()
     }
 
     /// Finishes encryption and returns the underlying writer.
@@ -498,15 +462,6 @@ impl<R: Read> AgeEncryptReader<R> {
         Ok(Self::with_cipher(input, prefix, cipher))
     }
 
-    /// Alias for [`AgeEncryptReader::new`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`AgeEncryptReader::new`].
-    pub fn with_recipients(input: R, recipients: &[AgeRecipient]) -> Result<Self> {
-        Self::new(input, recipients)
-    }
-
     /// Creates a low-level STREAM encrypting reader from a 32-byte payload
     /// key. No age header or payload nonce is emitted.
     ///
@@ -517,24 +472,6 @@ impl<R: Read> AgeEncryptReader<R> {
     pub fn from_payload_key(input: R, payload_key: &[u8]) -> Result<Self> {
         let cipher = cipher_from_key(payload_key)?;
         Ok(Self::with_cipher(input, Vec::new(), cipher))
-    }
-
-    /// Alias for [`AgeEncryptReader::from_payload_key`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`AgeEncryptReader::from_payload_key`].
-    pub fn from_key(input: R, payload_key: &[u8]) -> Result<Self> {
-        Self::from_payload_key(input, payload_key)
-    }
-
-    /// Alias for [`AgeEncryptReader::from_payload_key`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`AgeEncryptReader::from_payload_key`].
-    pub fn new_with_payload_key(input: R, payload_key: &[u8]) -> Result<Self> {
-        Self::from_payload_key(input, payload_key)
     }
 
     fn with_cipher(input: R, prefix: Vec<u8>, cipher: ChaCha20Poly1305) -> Self {
@@ -777,7 +714,19 @@ impl<R: Read> AgeDecryptReader<R> {
         }
     }
 
-    /// Creates a low-level payload decrypting reader from a 32-byte payload
+    /// Creates a low-level payload decrypting reader with default limits.
+    ///
+    /// `input` must begin at the first encrypted STREAM chunk, not at the
+    /// age header or payload nonce.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgeError`] if `payload_key` is not 32 bytes.
+    pub fn from_payload_key(input: R, payload_key: &[u8]) -> Result<Self> {
+        Self::from_payload_key_with_options(input, payload_key, AgeReadOptions::default())
+    }
+
+    /// Creates a low-level payload decrypting reader with explicit limits and a 32-byte payload
     /// key. `input` must begin at the first encrypted STREAM chunk, not at the
     /// age header or payload nonce.
     ///
@@ -785,7 +734,11 @@ impl<R: Read> AgeDecryptReader<R> {
     ///
     /// Returns [`AgeError`] when `payload_key` is not a valid ChaCha20-Poly1305
     /// key length or when `options` is invalid.
-    pub fn from_payload_key(input: R, payload_key: &[u8], options: AgeReadOptions) -> Result<Self> {
+    pub fn from_payload_key_with_options(
+        input: R,
+        payload_key: &[u8],
+        options: AgeReadOptions,
+    ) -> Result<Self> {
         let options = options.validate()?;
         let cipher = cipher_from_key(payload_key)?;
         Ok(Self::with_cipher(
@@ -793,29 +746,6 @@ impl<R: Read> AgeDecryptReader<R> {
             cipher,
             options,
         ))
-    }
-
-    /// Creates a low-level payload decrypting reader with default limits.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same key errors as [`AgeDecryptReader::from_payload_key`].
-    pub fn from_key(input: R, payload_key: &[u8]) -> Result<Self> {
-        Self::from_payload_key(input, payload_key, AgeReadOptions::default())
-    }
-
-    /// Alias for [`AgeDecryptReader::from_payload_key`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same key and option errors as
-    /// [`AgeDecryptReader::from_payload_key`].
-    pub fn new_with_payload_key(
-        input: R,
-        payload_key: &[u8],
-        options: AgeReadOptions,
-    ) -> Result<Self> {
-        Self::from_payload_key(input, payload_key, options)
     }
 
     /// Consumes the decryptor and returns the source, discarding unread buffered bytes.
@@ -1108,18 +1038,6 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
         )
     }
 
-    /// Alias for [`AgeDecryptReaderAt::from_payload_key`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`AgeDecryptReaderAt::from_payload_key`].
-    pub fn new_with_payload_key<S>(source: R, payload_key: &[u8], payload_size: S) -> Result<Self>
-    where
-        S: TryInto<u64>,
-    {
-        Self::from_payload_key(source, payload_key, payload_size)
-    }
-
     /// Creates a low-level payload random-access reader with explicit limits.
     ///
     /// # Errors
@@ -1196,28 +1114,6 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
                 "age plaintext length does not fit in usize",
             )
         })
-    }
-
-    /// Alias for [`AgeDecryptReaderAt::plaintext_size`].
-    #[must_use]
-    pub fn plaintext_len(&self) -> u64 {
-        self.plaintext_size()
-    }
-
-    /// Alias for [`AgeDecryptReaderAt::plaintext_size`].
-    #[must_use]
-    pub fn plaintext_length(&self) -> u64 {
-        self.plaintext_size()
-    }
-
-    /// Returns the plaintext length as `usize` when it fits.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`io::ErrorKind::InvalidData`] if the length does not fit in
-    /// `usize`.
-    pub fn len(&self) -> io::Result<usize> {
-        self.plaintext_size_usize()
     }
 
     /// Returns the encrypted file size supplied to the constructor.
@@ -1417,9 +1313,6 @@ impl<R: ReaderAt> ReaderAt for AgeDecryptReaderAt<R> {
     }
 }
 
-/// A short alias for [`AgeDecryptReaderAt`].
-pub type AgeReaderAt<R> = AgeDecryptReaderAt<R>;
-
 /// Creates an [`AgeEncryptWriter`] using the supplied recipients.
 ///
 /// # Errors
@@ -1558,18 +1451,6 @@ impl AgeFile {
         AgeEncryptReader::new(input, recipients)
     }
 
-    /// Alias for [`AgeFile::encrypt_stream_reader`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`AgeEncryptReader::new`].
-    pub fn encrypt_reader_stream<R: Read>(
-        input: R,
-        recipients: &[AgeRecipient],
-    ) -> Result<AgeEncryptReader<R>> {
-        Self::encrypt_stream_reader(input, recipients)
-    }
-
     /// Creates a streaming decrypting reader.
     ///
     /// # Errors
@@ -1580,18 +1461,6 @@ impl AgeFile {
         identities: &[AgeIdentity],
     ) -> Result<AgeDecryptReader<R>> {
         AgeDecryptReader::new(input, identities)
-    }
-
-    /// Alias for [`AgeFile::decrypt_stream_reader`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`AgeDecryptReader::new`].
-    pub fn decrypt_reader_stream<R: Read>(
-        input: R,
-        identities: &[AgeIdentity],
-    ) -> Result<AgeDecryptReader<R>> {
-        Self::decrypt_stream_reader(input, identities)
     }
 
     /// Creates a random-access decrypting reader and returns its plaintext
@@ -1752,16 +1621,10 @@ pub(crate) fn unwrap_file_key(
     header: &ParsedHeader,
     identities: &[AgeIdentity],
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let is_native = |identity: &&AgeIdentity| {
-        matches!(
-            identity,
-            AgeIdentity::X25519 { .. } | AgeIdentity::Hybrid { .. } | AgeIdentity::Scrypt { .. }
-        )
-    };
     let ordered = identities
         .iter()
-        .filter(is_native)
-        .chain(identities.iter().filter(|identity| !is_native(identity)));
+        .filter(|identity| identity.is_native())
+        .chain(identities.iter().filter(|identity| !identity.is_native()));
     unwrap_with_identities(
         header,
         ordered.map(|identity| identity as &dyn crate::Identity),
@@ -1928,6 +1791,7 @@ fn age_error_kind(error: &AgeError) -> io::ErrorKind {
         | AgeError::NoRecipients
         | AgeError::InvalidIdentityLine { .. }
         | AgeError::MalformedRecipientLine { .. } => io::ErrorKind::InvalidData,
+        #[cfg(feature = "ssh")]
         AgeError::PassphraseMissing { .. } => io::ErrorKind::InvalidInput,
     }
 }

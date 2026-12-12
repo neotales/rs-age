@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run all 147 official C2SP CCTV age vectors through the buffered and streaming readers.
 - Add `AgeArmorReader` for incremental ASCII armor decoding with bounded memory.
 - Test bidirectional interoperability in CI against checksum-pinned Go age v1.4.0, covering default PQ keys, classic X25519, ASCII armor, and scrypt passphrases.
+- Add the default-enabled `ssh` feature. Use `default-features = false` to omit SSH/RSA/OpenSSH dependencies. CI and release checks cover both configurations. The SSH build uses only the `openssh-bcrypt` feature of `neotales-x509` 0.1.0.
+- Add `SshRsaPublicKey::to_public_key()` to export a canonical `ssh-rsa <base64>` line and re-export `Zeroizing` at the crate root for secret buffers.
 
 ### Changed
 
@@ -23,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Use VaelJS 0.0.0-alpha.15 for CI scripts. Lock dependency resolution in CI and release checks, and require warning-free rustdoc for releases.
 - Exclude repository-only CI and instructions from the published package while retaining the CCTV tests and fixtures.
 - Update the README with runnable streaming and passphrase examples, compatibility notes, live badges, and a licence link that works on docs.rs.
+- Remove compiler deprecation warnings from classic-only encryption constructors. Classic encryption remains supported for interoperability today and is planned for deprecation in a future release. Prefer post-quantum recipients for new data; `AgeKey::generate()` still defaults to ML-KEM-768 + X25519.
 
 ### Fixed
 
@@ -34,7 +37,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Migration
 
 - `AgeRecipient::wrap_with_labels` now returns `Vec<String>` labels instead of `Vec<&'static str>`. Update explicit type annotations and borrow labels with `String::as_str` where needed.
-- `AgeReadOptions`, `ClientUi`, `HeaderInspection`, `AgeIdentity`, `AgeRecipient`, `AgeError`, and `PostQuantumStatus` are now `#[non_exhaustive]`. Use the options and UI constructors and builders, obtain `HeaderInspection` from `AgeFile::inspect`, and include `..` in struct patterns and a fallback arm in enum matches.
+- `AgeReadOptions`, `ClientUi`, `HeaderInspection`, `AgeError`, and `PostQuantumStatus` are now `#[non_exhaustive]`. Use the options and UI constructors and builders, obtain `HeaderInspection` from `AgeFile::inspect`, and include `..` in struct patterns and a fallback arm in enum matches.
+- `AgeIdentity` and `AgeRecipient` are opaque structs. Replace enum construction with the corresponding `from_*` constructors; replace variant matching with `kind()` or the relevant `is_*()` accessor. Use `recipient()`, `to_private_key()`, `to_public_key()`, `hybrid_public_key_bytes()`, or `tagged_public_key_bytes()` when exporting key material instead of reading variant fields. RSA and HPKE implementation types are no longer exposed.
+- Replace `AgeIdentity::from_ssh_rsa_private_key` with `from_ssh_private_key` for PEM, `from_ssh_private_key_bytes` for OpenSSH PEM bytes, or `from_encrypted_ssh_private_key` for passphrase-protected SSH keys. Replace `SshRsaPublicKey::key()` and `SshRsaKey::export_public_key` when exporting parsed keys with `SshRsaPublicKey::to_public_key()`.
+- Without `ssh`, SSH types, constructors, and `AgeError::PassphraseMissing` are unavailable. The generic key and key-list parsers report `AgeError::Unsupported` for SSH inputs. Header inspection continues to classify SSH stanzas syntactically.
+- Replace `AgeException` with `AgeError` (the `Error` and `Result` aliases remain).
+- Replace `AgeKey::create` and `AgeKey::new` with `AgeKey::generate`; replace `AgeKey::generate_pq` and `AgeKey::generate_post_quantum` with `AgeKey::generate_hybrid`. Replace `generate_pq_identity` and `generate_post_quantum_identity` with `generate_hybrid_identity`.
+- Replace `AgeIdentity::from_secret_key` with `from_private_key`. On both `AgeIdentity` and `AgeRecipient`, replace `from_x25519` with `from_x25519_bytes`.
+- On `AgeRecipient`, replace `from_tag_public_key` with `from_tagged_public_key` and `from_tag_public_key_bytes` with `from_tagged_public_key_bytes`.
+- On `AgeRecipient`, replace `from_tagged_p256_public_key` with `from_p256_tag_public_key`, and replace `from_p256_tag` and `from_tagged_p256_public_key_bytes` with `from_p256_tag_public_key_bytes`.
+- On `AgeRecipient`, replace `from_mlkem768p256tag_public_key` with `from_tagged_hybrid_public_key`, replace `from_mlkem768p256_tag` and `from_mlkem768p256tag_public_key_bytes` with `from_tagged_hybrid_public_key_bytes`, and replace `is_mlkem768_p256_tag` with `is_tagged_hybrid`.
+- On `AgeRecipient`, replace `from_passphrase_with_work_factor` with `from_passphrase`. Replace `from_ssh_rsa_public_key` with `from_ssh_public_key`, or use `SshRsaKey::parse_public_key` followed by `AgeRecipient::from_ssh_rsa_key` for RSA-only input.
+- On `AgeEncryptWriter` and `AgeEncryptReader`, replace `with_recipients` with `new`, and `from_key` and `new_with_payload_key` with `from_payload_key`. Replace `AgeEncryptWriter::close` with `finish`.
+- On `AgeDecryptReader`, replace `from_key(input, key)` with `from_payload_key(input, key)` for default limits. Replace both `from_payload_key(input, key, options)` and `new_with_payload_key(input, key, options)` with `from_payload_key_with_options(input, key, options)` for explicit limits.
+- Replace `AgeReaderAt` with `AgeDecryptReaderAt`. On `AgeDecryptReaderAt`, replace `new_with_payload_key` with `from_payload_key`, `plaintext_len` and `plaintext_length` with `plaintext_size`, and `len` with `plaintext_size_usize`.
+- On `AgeFile`, replace `encrypt_reader_stream` and `decrypt_reader_stream` with `encrypt_stream_reader` and `decrypt_stream_reader`, respectively.
 
 ## [0.0.0-alpha.7] - 2026-12-10
 

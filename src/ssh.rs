@@ -61,10 +61,26 @@ pub struct SshRsaPublicKey {
 }
 
 impl SshRsaPublicKey {
+    pub(crate) fn from_parts(public_key: RsaPublicKey, wire_key: Vec<u8>) -> Self {
+        Self {
+            public_key,
+            wire_key,
+        }
+    }
+
     /// Returns the parsed RSA public key.
     #[must_use]
-    pub fn key(&self) -> &RsaPublicKey {
+    pub(crate) fn key(&self) -> &RsaPublicKey {
         &self.public_key
+    }
+
+    /// Exports the canonical `ssh-rsa <base64>` authorized_keys line without a comment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgeError`] if the key violates the SSH RSA policy.
+    pub fn to_public_key(&self) -> Result<String> {
+        SshRsaKey::export_public_key(&self.public_key)
     }
 }
 
@@ -142,7 +158,7 @@ impl SshRsaKey {
     /// # Errors
     ///
     /// Returns [`AgeError`] when the key cannot be encoded in SSH wire form.
-    pub fn export_public_key(key: &RsaPublicKey) -> Result<String> {
+    pub(crate) fn export_public_key(key: &RsaPublicKey) -> Result<String> {
         validate_ssh_rsa_key(key)?;
         let wire = build_rsa_wire(
             rsa_to_be(key.n().as_ref()).as_slice(),
@@ -179,10 +195,7 @@ impl SshRsaKey {
         if canonical_wire != wire {
             return Err(AgeError::InvalidKey("non-canonical SSH RSA public key"));
         }
-        Ok(SshRsaPublicKey {
-            public_key: key,
-            wire_key: canonical_wire,
-        })
+        Ok(SshRsaPublicKey::from_parts(key, canonical_wire))
     }
 }
 
@@ -1040,7 +1053,7 @@ fn skip_line_break(text: &str, index: usize) -> Result<usize> {
     Err(AgeError::InvalidKey("invalid PEM line ending"))
 }
 
-pub(crate) fn validate_ssh_rsa_private_key(key: &RsaPrivateKey) -> Result<()> {
+fn validate_ssh_rsa_private_key(key: &RsaPrivateKey) -> Result<()> {
     validate_ssh_rsa_key(&key.to_public_key())?;
     for prime in key.primes() {
         let prime_bytes = rsa_to_be(prime.as_ref());

@@ -22,7 +22,7 @@
 // has no public API to document, so the lint firing here is noise rather than a
 // finding. Scoped to this file, so an undocumented public item in the crate is
 // still reported.
-#![allow(missing_docs, deprecated)]
+#![allow(missing_docs)]
 
 use std::{
     io::{self, Cursor, Write},
@@ -33,15 +33,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use neotales_age::{
     AgeIdentity, AgeKey, AgeRecipient, ClientUi, Confirm, DisplayMessage, Error, Identity,
     IdentityFactory, Plugin, PluginContext, PluginIdentity, PluginRecipient, Recipient,
-    RecipientFactory, RequestValue, Result, Stanza, WaitTimer, bech32, decrypt, encode_identity,
-    encode_recipient, encrypt_with_recipients, parse_plugin_identity, parse_plugin_recipient,
+    RecipientFactory, RequestValue, Result, Stanza, WaitTimer, Zeroizing, bech32, decrypt,
+    encode_identity, encode_recipient, encrypt_with_recipients, parse_plugin_identity,
+    parse_plugin_recipient,
 };
-// `Recipient::wrap` returns `Result<Vec<Stanza>>`, and the crate exports both,
-// so the recipient below needs no other name. `Identity` asks for
-// `Option<Zeroizing<Vec<u8>>>` in its return type, so an identity implementation
-// has to name `Zeroizing`; this crate reaches it through ``, its
-// own published dependency, rather than re-exporting it.
-use zeroize::Zeroizing;
 
 /// Real file data for the factories to be pointed at.
 const PLAINTEXT: &[u8] = b"a plugin recipient has to wrap a real file key";

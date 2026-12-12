@@ -254,7 +254,6 @@ pub(crate) fn wrap_hybrid(public_key: &[u8], file_key: &[u8]) -> Result<Stanza> 
 }
 
 #[cfg(test)]
-#[allow(deprecated)]
 mod tests {
     use super::{
         CLASSIC_ENCAPSULATED_KEY_LENGTH, CLASSIC_PUBLIC_KEY_LENGTH, HYBRID_ENCAPSULATED_KEY_LENGTH,
@@ -316,6 +315,9 @@ mod tests {
             .expect("classic tagged recipient");
         let encoded = recipient.to_public_key().expect("public key");
         assert!(encoded.starts_with("age1tag1"));
+        let raw = AgeRecipient::from_tagged_public_key_bytes(public_key).expect("raw tagged key");
+        assert!(raw.is_p256_tag());
+        assert_eq!(raw.to_public_key().expect("raw key round trip"), encoded);
         assert_eq!(
             AgeRecipient::from_public_key(&encoded)
                 .expect("round trip")
@@ -351,6 +353,9 @@ mod tests {
             .expect("hybrid tagged recipient");
         let encoded = recipient.to_public_key().expect("public key");
         assert!(encoded.starts_with("age1tagpq1"));
+        let raw = AgeRecipient::from_tagged_public_key_bytes(&public_key).expect("raw tagged key");
+        assert!(raw.is_tagged_hybrid());
+        assert_eq!(raw.to_public_key().expect("raw key round trip"), encoded);
         assert_eq!(
             AgeRecipient::from_public_key(&encoded)
                 .expect("round trip")
@@ -390,7 +395,6 @@ mod tests {
 
     #[test]
     fn labels_keep_hybrid_tagged_recipients_separate() {
-        #[allow(deprecated)]
         let classic = AgeRecipient::from_p256_tag_public_key_bytes(classic_public_key())
             .expect("classic tagged recipient");
         let hybrid = AgeRecipient::from_tagged_hybrid_public_key_bytes(hybrid_public_key())
@@ -402,7 +406,6 @@ mod tests {
         assert!(hybrid.compatible_with(&hybrid.clone()));
         assert_eq!(hybrid.kind(), "mlkem768p256tagv2");
 
-        #[allow(deprecated)]
         let x25519 = AgeRecipient::from_x25519_bytes([7u8; 32]);
         assert!(AgeRecipient::validate_labels(&[classic, x25519.clone()]).is_ok());
         assert!(AgeRecipient::validate_labels(&[hybrid, x25519]).is_err());

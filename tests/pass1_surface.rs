@@ -10,10 +10,33 @@ use std::{
 use neotales_age::{
     AgeArmor, AgeArmorReader, AgeDecryptReader, AgeDecryptReaderAt, AgeEncryptReader,
     AgeEncryptWriter, AgeError, AgeFile, AgeIdentity, AgeReadOptions, AgeRecipient, Identity,
-    PostQuantumStatus, ReaderAt, Recipient, Result, SshEd25519Key, Stanza,
+    PostQuantumStatus, ReaderAt, Recipient, Result, Stanza,
 };
 
 const CHUNK: usize = 64 * 1024;
+
+#[test]
+fn payload_key_decrypt_reader_supports_default_and_explicit_limits() {
+    let key = [0x42; 32];
+    let mut writer = AgeEncryptWriter::from_payload_key(Vec::new(), &key).expect("encryptor");
+    writer.write_all(b"payload").expect("write plaintext");
+    let ciphertext = writer.finish_and_get().expect("finish");
+
+    let mut reader =
+        AgeDecryptReader::from_payload_key(ciphertext.as_slice(), &key).expect("decryptor");
+    let mut plaintext = Vec::new();
+    reader.read_to_end(&mut plaintext).expect("verify payload");
+    assert_eq!(plaintext, b"payload");
+
+    let options = AgeReadOptions::new().with_max_payload_bytes(6);
+    let mut limited =
+        AgeDecryptReader::from_payload_key_with_options(ciphertext.as_slice(), &key, options)
+            .expect("decryptor");
+    let error = limited
+        .read_to_end(&mut Vec::new())
+        .expect_err("payload limit");
+    assert!(matches!(AgeError::from(error), AgeError::LimitExceeded(_)));
+}
 
 #[test]
 fn empty_identities_are_rejected_without_reading_input() {
@@ -436,15 +459,20 @@ fn scrypt_is_exclusive_in_concrete_and_dynamic_encryption() {
 }
 
 #[test]
-#[allow(deprecated)] // Exercise legacy SSH recipient interoperability.
+#[cfg(feature = "ssh")]
 fn ssh_recipient_serializes_without_a_comment() {
+    use neotales_age::{SshEd25519Key, SshRsaKey};
+
+    let rsa_line = include_str!("data/rsa-unbalanced.pub")
+        .split_ascii_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let rsa_key = SshRsaKey::parse_public_key(format!("{rsa_line} comment")).expect("parse RSA");
+    assert_eq!(rsa_key.to_public_key().expect("serialize RSA"), rsa_line);
     for line in [
         SshEd25519Key::export_public_key(&[0x44; 32]).expect("test public key"),
-        include_str!("data/rsa-unbalanced.pub")
-            .split_ascii_whitespace()
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(" "),
+        rsa_line,
     ] {
         let recipient =
             AgeRecipient::from_ssh_public_key(format!("{line} test-comment")).expect("parse");
@@ -453,25 +481,69 @@ fn ssh_recipient_serializes_without_a_comment() {
 }
 
 #[test]
-fn manually_constructed_ssh_rsa_recipients_still_enforce_modulus_bounds() {
-    use rsa::{BoxedUint, PublicKey};
+#[cfg(feature = "ssh")]
+fn ssh_rsa_recipient_import_enforces_modulus_bounds() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
 
     for size in [1024, 16_385] {
-        let mut bytes = vec![0xff; usize::div_ceil(size, 8)];
-        bytes[0] >>= (bytes.len() * 8) - size;
-        let modulus = BoxedUint::from_be_slice(&bytes, u32::try_from(size).expect("fixture size"))
-            .expect("fixture modulus");
-        let public_key =
-            PublicKey::new_with_size_limits(modulus, BoxedUint::from(65_537u32), size..=size)
-                .expect("synthetic public key");
-        let recipient = AgeRecipient::SshRsa {
-            public_key,
-            wire_key: Vec::new(),
-        };
+        let mut modulus = vec![0xff; usize::div_ceil(size, 8)];
+        modulus[0] >>= (modulus.len() * 8) - size;
+        if modulus[0] & 0x80 != 0 {
+            modulus.insert(0, 0); // Positive SSH mpint.
+        }
+        let mut wire = Vec::new();
+        for field in [b"ssh-rsa".as_slice(), &[1, 0, 1], &modulus] {
+            wire.extend(
+                u32::try_from(field.len())
+                    .expect("fixture field size")
+                    .to_be_bytes(),
+            );
+            wire.extend_from_slice(field);
+        }
+        let line = format!("ssh-rsa {}", STANDARD.encode(wire));
         assert!(matches!(
-            recipient.wrap(&[0; 16]),
+            AgeRecipient::from_ssh_public_key(line),
             Err(AgeError::InvalidKey(
                 "SSH RSA modulus must contain between 2048 and 16384 bits"
+            ))
+        ));
+    }
+}
+
+#[cfg(not(feature = "ssh"))]
+#[test]
+fn ssh_keys_report_the_missing_feature() {
+    use neotales_age::{parse_identities, parse_recipients};
+
+    for input in ["ssh-ed25519 AAAA", "ssh-rsa AAAA", "restrict ssh-rsa AAAA"] {
+        assert!(matches!(
+            AgeRecipient::from_public_key(input),
+            Err(AgeError::Unsupported(
+                "SSH recipients require the `ssh` feature"
+            ))
+        ));
+        assert!(matches!(
+            parse_recipients(&format!("# comment\n{input}\n")),
+            Err(AgeError::Unsupported(
+                "SSH recipients require the `ssh` feature"
+            ))
+        ));
+    }
+    for input in [
+        include_str!("data/rsa-unbalanced-openssh.pem"),
+        include_str!("data/rsa-unbalanced-pkcs1.pem"),
+        include_str!("data/rsa-unbalanced-pkcs8.pem"),
+    ] {
+        assert!(matches!(
+            AgeIdentity::from_private_key(input),
+            Err(AgeError::Unsupported(
+                "SSH identities require the `ssh` feature"
+            ))
+        ));
+        assert!(matches!(
+            parse_identities(&format!("# comment\n{input}")),
+            Err(AgeError::Unsupported(
+                "SSH identities require the `ssh` feature"
             ))
         ));
     }
@@ -517,6 +589,8 @@ fn unauthenticated_header_classifies_known_stanza_names_with_precedence() {
         AgeFile::inspect(&ciphertext).expect("inspect").post_quantum
     };
     for name in [
+        "ssh-ed25519",
+        "ssh-rsa",
         "piv-p256",
         "tpm-ecc",
         "tlock",

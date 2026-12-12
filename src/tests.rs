@@ -1,5 +1,4 @@
-#![allow(deprecated)]
-
+#[cfg(feature = "ssh")]
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -9,13 +8,13 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
+#[cfg(feature = "ssh")]
 use {
     ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey as EdEncodePrivateKey},
     rsa::{
         PrivateKey,
         pkcs8::{EncodePrivateKey as RsaEncodePrivateKey, LineEnding},
     },
-    zeroize::Zeroizing,
 };
 
 use super::*;
@@ -28,8 +27,10 @@ const CLI_SECRET_KEY: &str =
 const CLI_PAYLOAD_1: &str = "YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSB4QVZQeDY5YnVaNERmYnVNSDJ3bE9jMG4rWGlyK0RXbEFHakVGYlJsbW53ClhRaUJzS0phTDJLMWFMallaam10N2RNd2x6cTE2Mk9ISGtET1JmbFYra1EKLS0tIFJhTkJpU0xyQ25xRGNhQW96R1YrSlhCanlYWG0vVmNNdVpGNnJPajQwUnMKWdqnjYaTQdZHJ4vU5m48rxY9m/feGXQbvDhfnEono6YNIU7YhHRZdIenn15m+nzufZTvLcPSVdRhYj1SGQosrskc";
 const CLI_PAYLOAD_2: &str = "YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSByTU9DWVN5SFZiNE5jWFhBVzMra0JGYzZlK29lMzM5ODREcTVaN3VjdzNNClNpbTNKYm02bHpFY2lXeFVUd0t5MnpjTml1Ym5aR2cvU2dlT1ppM1llY2MKLS0tIGVSN3B4MUt3L00zZzMrWjdNZlJqc0d0bm5EMDlBVHNNenVYaGxWMXE3blEKIuhmz81/1hNsZOAi63+EhgKhrNODrRz96pphv5w3uPb8ljqcEU599CfUPhCBlRWmRQ6mXMMgnpHXjoT5Y9TLnQOKl+7cbE5MV1vUzOX/8oWqz1NWtOyZUICPe3g=";
 const CLI_PAYLOAD_3: &str = "YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBSTzdUM2VYYTZjbDdnQkFvbmRZR0pIYkRwSkJMc3J5RW5iUDg0RGU1aFhRCnZCSXdnVlFaUnkvNE5sZHVCQmlXenRUcDBPb0xwbTJrTmhQM2xtMjlJUlEKLS0tIHZRQTdzN1llRElIZDI1bHVIQlpiemd6K1JzTWk3aXU4cGZnUjBCaXphenMKtxIeSLnUtuTxpXxfNRguEaHZ2yxpsfubTP2cLuXdEuOlAfDLKbMkletOZH4wspvIYZY+t91v+lXQ215pDH7n+bl4ixMB5W90";
+#[cfg(feature = "ssh")]
 const SSH_ED25519_PUBLIC: &str =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB1t0ub2F9lTZ6t6m5yNsWfkMie4XDT+6H7SHJDdBPp3 dev@dev-atom";
+#[cfg(feature = "ssh")]
 const SSH_ED25519_PRIVATE: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n\
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
 QyNTUxOQAAACAdbdLm9hfZU2erepucjbFn5DInuFw0/uh+0hyQ3QT6dwAAAJAEIfZOBCH2\n\
@@ -38,7 +39,9 @@ AAAEBVhCL+YcUCguYWCNrEw0bRNUG17Lnm8V/pton1IvKKqx1t0ub2F9lTZ6t6m5yNsWfk\n\
 Mie4XDT+6H7SHJDdBPp3AAAADGRldkBkZXYtYXRvbQE=\n\
 -----END OPENSSH PRIVATE KEY-----\n";
 
+#[cfg(feature = "ssh")]
 const ENCRYPTED_ED25519_PUBLIC: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKs7TTH9R2uBYx1ZN+KmQq8ZCw9SL1KPdVPq22y4TxTm encrypted-age-test";
+#[cfg(feature = "ssh")]
 const ENCRYPTED_ED25519_PRIVATE: &str = r"-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABDaJA7LI6
 3c71klaIehXhCEAAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIKs7TTH9R2uBYx1Z
@@ -47,7 +50,9 @@ iUKgHMv4R2hHvfTlA+jkwGg3tOxtRn6YqOZManfmcrDXW2W3xOep3pn0B6Zt5Ym7poupeY
 SNGHwOkloSMUL0HAnT6hQMyG/ozLMZBrmKRl1cTNZaMVrzqaWq+0/3+DWfECWGFiJUMVX0
 HhEHIwdOTDZ5sZxH3J5n+oTQAyoXnVgvHZNB8=
 -----END OPENSSH PRIVATE KEY-----";
+#[cfg(feature = "ssh")]
 const ENCRYPTED_RSA_PUBLIC: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC4zv3zpuRJx48i975a6JCS25CtCNny66hqentE2MPaAqxfh1jkuDh04XZkgvyIaICIy/zYMyjCGECq0OgeVJU9iCxdLJu/qvR2l4p8d+gSalftTtBHJDIPKUvzhN4u9pYixsul3bnRKQG5XJGVNRXCZ3hVaAmpjwGuXAytXUj8tCRbbcB4umvnA4EFr6vv7YrZJwvW2EzDopSOBgioMn/M0+lvDBvegDswa0LXFEV2wwGNoZf1u2XqO4TaI+GKtqxsqgPQBYkLfKaFdG85PNn9fK/OyB9Cy5+rwvdvDb8QxtC2TLmil+NH5ixhzOr0xx//JmlAXYi1rKpclcSQxvq/ encrypted-age-test";
+#[cfg(feature = "ssh")]
 const ENCRYPTED_RSA_PRIVATE: &str = r"-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABBYZ5b+Ir
 ohv4nDtFMyvvt3AAAAGAAAAAEAAAEXAAAAB3NzaC1yc2EAAAADAQABAAABAQC4zv3zpuRJ
@@ -76,7 +81,9 @@ dDkT+YTF+s2zHg9qj+C/RW+2FFDRhtYJ3Hf977WlvfyF2KaPiyrzn63BBzSqK89bhRQq9K
 CEgYso034bSt1kpxXkfdWvBg2RvRpWiKM0ObbpCw5QseEI6YFA45qNcB5XWQL9sdtB9b6M
 URvR1YlqCDj291pFOcAxQGTbZEXx4=
 -----END OPENSSH PRIVATE KEY-----";
+#[cfg(feature = "ssh")]
 const ENCRYPTED_CBC_PUBLIC: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ2CmMz8a8NmRKdvMohzag2Hnnv+8112n/9GoBt8Ne7I encrypted-age-cbc-test";
+#[cfg(feature = "ssh")]
 const ENCRYPTED_CBC_PRIVATE: &str = r"-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jYmMAAAAGYmNyeXB0AAAAGAAAABBtpqFNu7
 VaiyZe/8dNZ4ctAAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIJ2CmMz8a8NmRKdv
@@ -85,7 +92,9 @@ Mjxm4cnehWv1uYKONg7MnnTQE17LvZwLTOPxbbvZYmmsATLZq06RW02QvQwyDt0AtvF8vf
 5VeRUH24p7Fa6DXL+SrGpdkkrk718cEfG0Q+UViofzWXgU0+hMeUbUl9hDVR1snapPY1o0
 4sfggAET6QuL3iybdCdtH5zucjH6Cv9bQI5RQ=
 -----END OPENSSH PRIVATE KEY-----";
+#[cfg(feature = "ssh")]
 const LEGACY_RSA_PUBLIC: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCd3poVW8FgAJ5t8dQbrKP0xbipEPSP1p8Crhsbx9rgegR09g44xHrLYx3oRV5/Yb2q8J6G0RzOSQnkIRSDPHph/FZkTr+oBZohAHT3FjqWDYu6KQyAmOb8gN5RJxAn5c8Ym6NOWKuQEP6N6Lr4YMqKzBt++EUiFkSITa2LtyiSdJ/NcPeiZF2BW3T8NUfX6EfkObKSLLX+RB+mrKAGUaGyg+SuYKMYP8S5J/3Y+iJVd7qMQteaZWBHzTwsQyfxW8991ASnumcGGV73HIkx0yzYvpL4V91i7vq7PhVsMBESDjK0MnOrZaCPkXpVlSl4Z75ByuxO5NBtGt0/7FKYz8Nh";
+#[cfg(feature = "ssh")]
 const LEGACY_RSA_PRIVATE: &str = r"-----BEGIN RSA PRIVATE KEY-----
 Proc-Type: 4,ENCRYPTED
 DEK-Info: AES-256-CBC,31758A41151960D0173D53F782BFFE80
@@ -343,6 +352,7 @@ fn encrypts_to_multiple_recipients() {
 }
 
 #[test]
+#[cfg(feature = "ssh")]
 fn ssh_ed25519_fixture_round_trips() {
     let recipient = AgeRecipient::from_ssh_public_key(SSH_ED25519_PUBLIC).expect("recipient");
     let identity = AgeIdentity::from_ssh_private_key(SSH_ED25519_PRIVATE).expect("identity");
@@ -354,6 +364,7 @@ fn ssh_ed25519_fixture_round_trips() {
 }
 
 #[test]
+#[cfg(feature = "ssh")]
 fn ssh_authorized_key_options_and_ed25519_pkcs8_are_supported() {
     let signing = SigningKey::from_bytes(&[42u8; 32]);
     let public = SshEd25519Key::export_public_key(&signing.to_bytes()).expect("public");
@@ -393,6 +404,7 @@ fn rejects_mixed_scrypt_recipient() {
 }
 
 #[test]
+#[cfg(feature = "ssh")]
 fn ssh_rsa_round_trips() {
     let mut rng = getrandom::rand_core::UnwrapErr(getrandom::SysRng);
     let private = PrivateKey::new(&mut rng, 2048).expect("RSA key");
@@ -480,6 +492,7 @@ fn truncated_header_and_bad_mac_are_rejected() {
 }
 
 #[test]
+#[cfg(feature = "ssh")]
 fn encrypted_ed25519_identity_is_lazy_and_cached() {
     let calls = Arc::new(AtomicUsize::new(0));
     let callback_calls = Arc::clone(&calls);
@@ -509,6 +522,7 @@ fn encrypted_ed25519_identity_is_lazy_and_cached() {
 }
 
 #[test]
+#[cfg(feature = "ssh")]
 fn encrypted_identity_does_not_prompt_for_another_recipient() {
     let other = AgeKey::generate().expect("other key");
     let other_recipient = AgeRecipient::from_public_key(&other.public_key).expect("recipient");
@@ -532,6 +546,7 @@ fn encrypted_identity_does_not_prompt_for_another_recipient() {
 }
 
 #[test]
+#[cfg(feature = "ssh")]
 fn encrypted_ed25519_identity_rejects_wrong_passphrase_and_callback_errors() {
     let recipient = AgeRecipient::from_ssh_public_key(ENCRYPTED_ED25519_PUBLIC).expect("recipient");
     let encrypted = AgeFile::encrypt(b"secret", std::slice::from_ref(&recipient)).expect("encrypt");
@@ -553,6 +568,7 @@ fn encrypted_ed25519_identity_rejects_wrong_passphrase_and_callback_errors() {
 }
 
 #[test]
+#[cfg(feature = "ssh")]
 fn encrypted_rsa_identity_round_trips_and_checks_public_key() {
     let identity = AgeIdentity::from_encrypted_ssh_private_key(
         ENCRYPTED_RSA_PUBLIC,
@@ -580,6 +596,7 @@ fn encrypted_rsa_identity_round_trips_and_checks_public_key() {
 }
 
 #[test]
+#[cfg(feature = "ssh")]
 fn encrypted_openssh_cbc_and_legacy_pem_round_trip() {
     let cbc = AgeIdentity::from_encrypted_ssh_private_key(
         ENCRYPTED_CBC_PUBLIC,
@@ -608,6 +625,7 @@ fn encrypted_openssh_cbc_and_legacy_pem_round_trip() {
 }
 
 #[test]
+#[cfg(feature = "ssh")]
 fn encrypted_openssh_reports_embedded_public_key_and_rejects_unencrypted_pem() {
     let error = AgeIdentity::from_ssh_private_key(ENCRYPTED_ED25519_PRIVATE)
         .expect_err("encrypted key should require a passphrase");

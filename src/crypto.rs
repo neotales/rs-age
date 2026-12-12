@@ -9,18 +9,22 @@ use {
     },
     hkdf::Hkdf,
     hmac::{Hmac, Mac},
-    rsa::{Oaep, PrivateKey, PublicKey as RsaPublicKey, traits::PublicKeyParts as _},
     sha2::{Digest, Sha256},
     x25519_dalek::{PublicKey, StaticSecret},
     zeroize::Zeroizing,
 };
 
+#[cfg(feature = "ssh")]
+use rsa::{Oaep, PrivateKey, PublicKey as RsaPublicKey, traits::PublicKeyParts as _};
+
 use crate::error::{AgeError, Result};
 
 pub(crate) const FILE_KEY_LENGTH: usize = 16;
 pub(crate) const X25519_LABEL: &[u8] = b"age-encryption.org/v1/X25519";
+#[cfg(feature = "ssh")]
 pub(crate) const SSH_ED25519_LABEL: &[u8] = b"age-encryption.org/v1/ssh-ed25519";
-pub(crate) const SSH_RSA_LABEL: &[u8] = b"age-encryption.org/v1/ssh-rsa";
+#[cfg(feature = "ssh")]
+const SSH_RSA_LABEL: &[u8] = b"age-encryption.org/v1/ssh-rsa";
 pub(crate) const SCRYPT_LABEL: &[u8] = b"age-encryption.org/v1/scrypt";
 
 /// Fills a byte array with operating-system entropy.
@@ -122,6 +126,7 @@ pub(crate) fn derive_scrypt_key(
 }
 
 /// Computes the four-byte SSH age fingerprint for a wire public key.
+#[cfg(feature = "ssh")]
 pub(crate) fn ssh_fingerprint(wire_key: &[u8]) -> String {
     let digest = Sha256::digest(wire_key);
     let mut short = [0u8; 4];
@@ -152,6 +157,7 @@ pub(crate) fn public_key_fingerprint(public_key: &[u8]) -> String {
 }
 
 /// Encrypts with RSA-OAEP-SHA-256 and the age SSH RSA label.
+#[cfg(feature = "ssh")]
 pub(crate) fn rsa_oaep_encrypt(key: &RsaPublicKey, message: &[u8]) -> Result<Vec<u8>> {
     let padding = Oaep::<Sha256>::new_with_label(SSH_RSA_LABEL.to_vec());
     let mut rng = getrandom::rand_core::UnwrapErr(getrandom::SysRng);
@@ -160,6 +166,7 @@ pub(crate) fn rsa_oaep_encrypt(key: &RsaPublicKey, message: &[u8]) -> Result<Vec
 }
 
 /// Decrypts with RSA-OAEP-SHA-256 and the age SSH RSA label.
+#[cfg(feature = "ssh")]
 pub(crate) fn rsa_oaep_decrypt(key: &PrivateKey, ciphertext: &[u8]) -> Result<Vec<u8>> {
     if ciphertext.len() != key.size() {
         return Err(AgeError::AuthenticationFailed);
@@ -170,7 +177,7 @@ pub(crate) fn rsa_oaep_decrypt(key: &PrivateKey, ciphertext: &[u8]) -> Result<Ve
         .map_err(|_| AgeError::AuthenticationFailed)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ssh"))]
 mod tests {
     use super::*;
 

@@ -8,8 +8,8 @@ fn hybrid_keys_and_file_keys_round_trip() {
 
     let recipient = AgeRecipient::from_public_key(&key.public_key).expect("recipient");
     let identity = AgeIdentity::from_private_key(&key.private_key).expect("identity");
-    assert!(matches!(recipient, AgeRecipient::Hybrid { .. }));
-    assert!(matches!(identity, AgeIdentity::Hybrid { .. }));
+    assert_eq!(recipient.kind(), "mlkem768x25519");
+    assert!(identity.is_hybrid());
     assert_eq!(
         recipient.to_public_key().expect("public key"),
         key.public_key
@@ -54,14 +54,8 @@ fn hybrid_parse_helpers_dispatch_without_exposing_secrets() {
 
     let parsed_identity = parse_identities(&encoded).expect("identities");
     let parsed_recipient = parse_recipients(&encoded_public).expect("recipients");
-    assert!(matches!(
-        parsed_identity.as_slice(),
-        [AgeIdentity::Hybrid { .. }]
-    ));
-    assert!(matches!(
-        parsed_recipient.as_slice(),
-        [AgeRecipient::Hybrid { .. }]
-    ));
+    assert!(matches!(parsed_identity.as_slice(), [key] if key.is_hybrid()));
+    assert!(matches!(parsed_recipient.as_slice(), [key] if key.kind() == "mlkem768x25519"));
     assert!(parse_identities(&encoded.to_ascii_lowercase()).is_err());
     assert!(parse_recipients(&encoded_public.to_ascii_uppercase()).is_err());
     assert!(!format!("{identity:?}").contains(&encoded));
@@ -98,7 +92,6 @@ fn hybrid_labels_separate_post_quantum_and_classic_recipients() {
         .expect("hybrid identity")
         .recipient()
         .expect("hybrid recipient");
-    #[allow(deprecated)]
     let classic = generate_x25519_identity()
         .expect("classic identity")
         .recipient()
@@ -131,7 +124,6 @@ fn scrypt_carries_post_quantum_label_and_parse_pq_rejects_classic() {
     let pq = AgeKey::generate().expect("default generate is pq");
     assert!(pq.public_key.starts_with("age1pq1"));
     assert!(pq.private_key.starts_with("AGE-SECRET-KEY-PQ-1"));
-    #[allow(deprecated)]
     let classic = AgeKey::generate_x25519().expect("classic key");
     assert!(classic.public_key.starts_with("age1"));
     assert!(!classic.public_key.starts_with("age1pq1"));
@@ -164,7 +156,6 @@ fn header_inspection_and_recipient_cap_work() {
         }
     );
 
-    #[allow(deprecated)]
     let classic = AgeKey::generate_x25519().expect("classic");
     let classic_recipient =
         AgeRecipient::from_public_key(&classic.public_key).expect("classic recipient");

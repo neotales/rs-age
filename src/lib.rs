@@ -7,9 +7,9 @@
 //!
 //! The crate supports native X25519 and post-quantum ML-KEM-768 + X25519
 //! hybrid keys, encryption-only tagged P-256 and ML-KEM-768 + P-256
-//! recipients, scrypt passphrases, and SSH Ed25519 and RSA keys. It implements
-//! the binary STREAM payload and strict ASCII armor directly; it does not wrap
-//! another age implementation.
+//! recipients, scrypt passphrases, and SSH Ed25519 and RSA keys (with the
+//! default `ssh` feature). It implements the binary STREAM payload and strict
+//! ASCII armor directly; it does not wrap another age implementation.
 
 // The readme is this crate's front page on the registry, so its examples are
 // included here and compiled as doctests. An example in a readme that nothing
@@ -19,6 +19,7 @@
 pub mod bech32;
 mod codec;
 mod crypto;
+#[cfg(feature = "ssh")]
 mod curve25519;
 mod error;
 mod file;
@@ -30,6 +31,7 @@ mod parse;
 mod plugin;
 mod pq;
 mod recipient;
+#[cfg(feature = "ssh")]
 mod ssh;
 pub mod streaming;
 mod tagged;
@@ -41,7 +43,7 @@ mod pq_tests;
 mod tests;
 
 pub use codec::{AgeArmor, AgeArmorReader, maximum_armored_characters};
-pub use error::{AgeError, AgeException, Error, Result};
+pub use error::{AgeError, Error, Result};
 pub use file::{
     AgeFile, HeaderInspection, PostQuantumStatus, decrypt, decrypt_armored,
     decrypt_armored_with_options, encrypt, encrypt_armored,
@@ -96,16 +98,20 @@ pub use recipient::{
     AgeRecipient, DEFAULT_MAX_SCRYPT_WORK_FACTOR, DEFAULT_SCRYPT_WORK_FACTOR,
     MAX_SCRYPT_WORK_FACTOR, MIN_SCRYPT_WORK_FACTOR, POSTQUANTUM_LABEL, validate_work_factor,
 };
+#[cfg(feature = "ssh")]
 pub use ssh::{SshEd25519Key, SshEd25519PublicKey, SshRsaKey, SshRsaPublicKey};
 pub use streaming::{
-    AgeDecryptReader, AgeDecryptReaderAt, AgeEncryptReader, AgeEncryptWriter, AgeReaderAt,
-    AgeSliceReaderAt, ReaderAt, decrypt_reader, decrypt_reader_at, decrypt_reader_at_slice,
+    AgeDecryptReader, AgeDecryptReaderAt, AgeEncryptReader, AgeEncryptWriter, AgeSliceReaderAt,
+    ReaderAt, decrypt_reader, decrypt_reader_at, decrypt_reader_at_slice,
     decrypt_reader_at_slice_with_options, decrypt_reader_at_with_options, encrypt_reader,
     encrypt_writer,
 };
 pub use traits::{Identity, Recipient};
 
-use zeroize::Zeroizing;
+/// Wraps secret buffers such as file keys and passphrases so they are wiped on drop.
+///
+/// Re-exported for callers implementing identities or supplying passphrase callbacks.
+pub use zeroize::Zeroizing;
 
 use crate::crypto::{random_array, x25519_base};
 
@@ -144,13 +150,14 @@ impl AgeKey {
 
     /// Generates a fresh legacy X25519 key pair (`age1...` / `AGE-SECRET-KEY-1...`).
     ///
+    /// Classic (non-post-quantum) encryption is supported for interoperability
+    /// today and is planned for deprecation in a future release. Prefer
+    /// post-quantum recipients for new data.
+    ///
     /// # Errors
     ///
     /// Returns [`AgeError::Random`] when operating-system entropy is
     /// unavailable, or [`AgeError`] if Bech32 encoding fails.
-    #[deprecated(
-        note = "X25519 keys are not post-quantum; use AgeKey::generate() or AgeKey::generate_hybrid()"
-    )]
     pub fn generate_x25519() -> Result<Self> {
         let secret = Zeroizing::new(random_array::<32>()?);
         let public = Zeroizing::new(x25519_base(&secret));
@@ -174,42 +181,6 @@ impl AgeKey {
             public_key: identity.recipient()?.to_public_key()?,
             private_key: identity.to_private_key()?,
         })
-    }
-
-    /// Alias for [`AgeKey::generate_hybrid`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`AgeKey::generate_hybrid`].
-    pub fn generate_pq() -> Result<Self> {
-        Self::generate_hybrid()
-    }
-
-    /// Alias for [`AgeKey::generate_hybrid`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`AgeKey::generate_hybrid`].
-    pub fn generate_post_quantum() -> Result<Self> {
-        Self::generate_hybrid()
-    }
-
-    /// Alias for [`AgeKey::generate`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`AgeKey::generate`].
-    pub fn create() -> Result<Self> {
-        Self::generate()
-    }
-
-    /// Alias for [`AgeKey::generate`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`AgeKey::generate`].
-    pub fn new() -> Result<Self> {
-        Self::generate()
     }
 
     /// Creates a key pair from already encoded strings without validating
@@ -238,12 +209,13 @@ impl AgeKey {
 
 /// Generates a legacy native age X25519 identity.
 ///
+/// Classic (non-post-quantum) encryption is supported for interoperability
+/// today and is planned for deprecation in a future release. Prefer
+/// post-quantum recipients for new data.
+///
 /// # Errors
 ///
 /// Returns [`AgeError::Random`] when operating-system entropy is unavailable.
-#[deprecated(
-    note = "X25519 keys are not post-quantum; use generate_hybrid_identity() or generate_pq_identity()"
-)]
 pub fn generate_x25519_identity() -> Result<AgeIdentity> {
     let secret = Zeroizing::new(random_array::<32>()?);
     Ok(AgeIdentity::from_x25519_bytes(*secret))
@@ -256,22 +228,4 @@ pub fn generate_x25519_identity() -> Result<AgeIdentity> {
 /// Returns [`AgeError::Random`] when operating-system entropy is unavailable.
 pub fn generate_hybrid_identity() -> Result<AgeIdentity> {
     AgeIdentity::generate_hybrid()
-}
-
-/// Alias for [`generate_hybrid_identity`].
-///
-/// # Errors
-///
-/// Returns the same errors as [`generate_hybrid_identity`].
-pub fn generate_pq_identity() -> Result<AgeIdentity> {
-    generate_hybrid_identity()
-}
-
-/// Alias for [`generate_hybrid_identity`].
-///
-/// # Errors
-///
-/// Returns the same errors as [`generate_hybrid_identity`].
-pub fn generate_post_quantum_identity() -> Result<AgeIdentity> {
-    generate_hybrid_identity()
 }
