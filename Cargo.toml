@@ -9,7 +9,8 @@ repository = "https://github.com/neotales/rs-age"
 authors = ["x0craft"]
 readme = "README.md"
 keywords = ["age", "encryption", "file-encryption", "identity", "ssh"]
-categories = ["cryptography", "command-line-interface"]
+categories = ["cryptography"]
+exclude = ["/.github", "/AGENTS.md", "/RELEASE.md"]
 
 [dependencies]
 aes = "0.9.4"
@@ -49,7 +50,3 @@ private_intra_doc_links = "warn"
 [lints.clippy]
 all = "warn"
 pedantic = "warn"
-
-[workspace]
-members = ["."]
-resolver = "3"

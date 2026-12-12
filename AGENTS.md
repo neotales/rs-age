@@ -1,0 +1,36 @@
+# Repository notes (`neotales-age`)
+
+Single library crate. Public exports are in `src/lib.rs`, integration tests are
+in `tests/`, and fixture data is in `tests/data/`. CI and release helpers are
+in `.github/`. Use Rust `1.100.0` as pinned in `rust-toolchain.toml`.
+
+## Verification gates
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --locked --all-targets --all-features -- -D warnings`
+- `cargo test --locked --all-targets --all-features` (includes `tests/cctv.rs`;
+  run it alone with `cargo test --locked --test cctv`)
+- `cargo test --locked --doc --all-features`
+- `RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps`
+- `cargo deny --locked check`
+- `cargo audit`
+- `cargo publish --dry-run --locked --allow-dirty` before commit, then
+  `cargo publish --dry-run --locked` on the clean commit. Keep the compressed
+  package below 500 KiB and retain `tests/cctv.rs` and `tests/data/cctv`.
+- `cargo test --locked --test interop -- --ignored` runs `tests/interop.rs`.
+  Use Go age v1.4.0 with `AGE_BIN` and `AGE_KEYGEN_BIN` or put `age` and
+  `age-keygen` on `PATH`. The passphrase test also needs GNU `timeout` and
+  util-linux `script`. Missing tools fail the test.
+- Use VaelJS `0.0.0-alpha.15` to run `.github/scripts/check-action-pins.vts`,
+  `check-msrv.vts`, and `print-package-version.vts`. Run
+  `TAG=v0.0.0-alpha.7 vjs .github/scripts/check-tag-version.vts` (exit 0)
+  and `TAG=v0.1.0 vjs .github/scripts/check-tag-version.vts` (exit 1).
+  Run `manifest.vts` and `toml.vts` directly to check module loading. The version
+  scripts exercise both helpers against the manifest.
+
+## Crate invariants
+
+- Keep `unsafe_code = "forbid"`.
+- Keep default key generation post-quantum (ML-KEM-768 + X25519).
+- Preserve all 147 official CCTV vectors and their buffered and streaming checks.
+- Keep secret material redacted in `Debug` output.

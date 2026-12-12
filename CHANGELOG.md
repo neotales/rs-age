@@ -5,6 +5,33 @@ All notable changes to `neotales-age` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- Reject non-contributory X25519 inputs in hybrid XWing decapsulation through `hpke` 0.15.
+
+### Added
+
+- Run all 147 official C2SP CCTV age vectors through the buffered and streaming readers.
+- Add `AgeArmorReader` for incremental ASCII armor decoding with bounded memory.
+- Test bidirectional interoperability in CI against checksum-pinned Go age v1.4.0, covering default PQ keys, classic X25519, ASCII armor, and scrypt passphrases.
+
+### Changed
+
+- Mark extensible public types non-exhaustive. Construct `AgeReadOptions` and `ClientUi` through their constructors and builders, and include a fallback arm when matching non-exhaustive enums.
+- Reduce allocations and copies in ASCII armor and STREAM processing, including random-access chunk reads. Stream armored file decryption and reduce SSH RSA-2048 key import overhead.
+- Use VaelJS 0.0.0-alpha.15 for CI scripts. Lock dependency resolution in CI and release checks, and require warning-free rustdoc for releases.
+- Exclude repository-only CI and instructions from the published package while retaining the CCTV tests and fixtures.
+- Update the README with runnable streaming and passphrase examples, compatibility notes, live badges, and a licence link that works on docs.rs.
+
+### Fixed
+
+- Enforce the sole-recipient rule for scrypt across concrete and dynamic encryption APIs. Validate read options on the dynamic decryption path.
+- Cancel and join the plugin wait timer when the operation ends, and notify only on a genuine timeout. Report missing plugin executables as `AgeError::MissingPlugin`.
+- Describe header inspection as unauthenticated syntax classification and document that streaming decryption must reach EOF before the entire payload is verified.
+- Prevent manual release dispatches from publishing, even when dispatched from a tag.
+
 ## [0.0.0-alpha.7] - 2026-12-10
 
 ### Security
@@ -15,6 +42,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Updated `neotales-x509` dependency from `0.0.0-alpha.6` to `0.0.0-alpha.7`.
 - Replaced Python helpers in `.github/` workflows with VaelJS (`vjs`) scripts and `.github/actions/setup-vjs`.
+
+## [0.0.0-alpha.6] - 2026-12-08
+
+### Changed
+
+- Updated `neotales-x509` to `0.0.0-alpha.6`.
 
 ## [0.0.0-alpha.5] - 2026-12-08
 

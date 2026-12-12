@@ -1,45 +1,39 @@
-//! Interoperation against a reference age implementation.
+//! Bidirectional interoperability with Go age v1.4.0.
 //!
-//! These tests shell out to a reference CLI, so they are `#[ignore]`d and run in
-//! the interop lane rather than in an ordinary `cargo test`. A test that silently
-//! passes because the tool was missing is worse than no test, so when one of these
-//! does run and cannot find the tool, it fails. There is no skip path.
-//!
-//! Run them with:
+//! CI runs these ignored tests in the pinned Linux interop job. To run locally,
+//! install Go age v1.4.0 (`age` and `age-keygen`) and provide GNU `timeout` and
+//! util-linux `script` for the passphrase prompts:
 //!
 //! ```text
-//! cargo test -p neotales-age --test interop -- --ignored
+//! AGE_BIN=/path/to/age AGE_KEYGEN_BIN=/path/to/age-keygen \
+//!   cargo test --locked --test interop -- --ignored
 //! ```
 //!
-//! The tool is located through `NEOTALES_AGE_REFERENCE_BIN`, and falls back to
-//! `rage` on `PATH`. The lane is run on all three platforms, and the version used
-//! is recorded in the area README rather than discovered at test time, so a
-//! reference implementation that changes behaviour shows up as a version bump
-//! rather than as a mystery.
-
-#![allow(missing_docs)] // A test binary has no public API to document.
+//! The defaults are `age` and `age-keygen` on PATH. Missing tools fail the tests.
 
 use neotales_age::{AgeFile, AgeIdentity, AgeKey, AgeRecipient};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
-/// Locates the reference CLI, or fails with a message that says how to provide it.
-fn reference_bin() -> PathBuf {
-    if let Some(path) = std::env::var_os("NEOTALES_AGE_REFERENCE_BIN") {
-        return path.into();
-    }
-    PathBuf::from("rage")
+const PLAINTEXT: &[u8] = b"neotales-age and Go age interop\n";
+const PASSPHRASE: &str = "public interop test passphrase";
+
+fn binary(variable: &str, default: &str) -> PathBuf {
+    std::env::var_os(variable).map_or_else(|| PathBuf::from(default), PathBuf::from)
 }
 
-/// A scratch directory for one test, cleaned up when the test ends.
-///
-/// The existing crate tests name theirs after the process id. These run in
-/// parallel inside one process, so the name has to carry the test as well:
-/// sharing a directory means one test's cleanup deletes the files another is
-/// still reading, which fails intermittently and looks like a format problem.
-struct Scratch {
-    path: PathBuf,
+fn age() -> Command {
+    Command::new(binary("AGE_BIN", "age"))
 }
+
+fn keygen() -> Command {
+    Command::new(binary("AGE_KEYGEN_BIN", "age-keygen"))
+}
+
+/// Keeps each test's generated identity files separate and cleans up on unwind.
+struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(test: &str) -> Self {
@@ -47,137 +41,221 @@ impl Scratch {
             "neotales-age-interop-{}-{test}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create scratch directory");
-        Self { path }
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path).expect("create interop directory");
+        Self(path)
     }
 
     fn file(&self, name: &str) -> PathBuf {
-        self.path.join(name)
+        self.0.join(name)
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-/// Runs the reference CLI, failing with its own stderr if it is unhappy.
-///
-/// Panicking on a non-zero status is the point. A reference tool that exits
-/// non-zero has told us the container is wrong, and a test that treats that as a
-/// pass is the exact failure this file exists to prevent.
-fn reference(args: &[&str]) -> Vec<u8> {
-    let bin = reference_bin();
-    let output = Command::new(&bin)
-        .args(args)
+fn run(command: &mut Command, operation: &str) -> Vec<u8> {
+    let output = command
         .output()
-        .unwrap_or_else(|e| panic!("cannot run the reference tool {}: {e}", bin.display()));
-
+        .unwrap_or_else(|error| panic!("could not start {operation}: {:?}", error.kind()));
     assert!(
         output.status.success(),
-        "reference tool {} {:?} failed: {}",
-        bin.display(),
-        args,
-        String::from_utf8_lossy(&output.stderr)
+        "{operation} failed ({})",
+        output.status
     );
     output.stdout
 }
 
-fn write(path: &Path, bytes: &[u8]) {
-    std::fs::write(path, bytes).expect("write file");
-}
+#[allow(deprecated)] // The classic key generator is needed for the compatibility test.
+fn key_interop(case: &str, pq: bool, armor: bool) {
+    let scratch = Scratch::new(case);
+    let public_prefix = if pq { "age1pq1" } else { "age1" };
+    let private_prefix = if pq {
+        "AGE-SECRET-KEY-PQ-1"
+    } else {
+        "AGE-SECRET-KEY-1"
+    };
 
-#[test]
-#[ignore = "requires the reference age CLI; run in the interop lane"]
-fn reference_tool_decrypts_a_container_we_wrote() {
-    let scratch = Scratch::new("we-write");
-    let key = AgeKey::generate().expect("key");
-    let identity_file = scratch.file("identity.txt");
-    write(&identity_file, key.private_key.as_bytes());
+    let key = if pq {
+        AgeKey::generate()
+    } else {
+        AgeKey::generate_x25519()
+    }
+    .expect("generate Rust key");
+    assert!(key.public_key.starts_with(public_prefix));
+    assert!(key.private_key.starts_with(private_prefix));
+    let identity = scratch.file("rust-identity.txt");
+    fs::write(&identity, format!("{}\n", key.private_key)).expect("write Rust identity");
+    let recipient = AgeRecipient::from_public_key(&key.public_key).expect("Rust recipient");
 
-    let recipient = AgeRecipient::from_public_key(&key.public_key).expect("recipient");
-    let plaintext = b"written by neotales-age, read by the reference tool\n";
-    let ciphertext = AgeFile::encrypt(plaintext, &[recipient]).expect("encrypt");
-
-    let container = scratch.file("container.age");
-    write(&container, &ciphertext);
-
-    let decrypted = reference(&[
-        "-d",
-        "-i",
-        identity_file.to_str().expect("path"),
-        container.to_str().expect("path"),
-    ]);
-
+    let ciphertext = if armor {
+        AgeFile::encrypt_armored(PLAINTEXT, &[recipient])
+            .expect("encrypt Rust armor")
+            .into_bytes()
+    } else {
+        AgeFile::encrypt(PLAINTEXT, &[recipient]).expect("encrypt Rust binary")
+    };
+    let container = scratch.file("rust.age");
+    fs::write(&container, ciphertext).expect("write Rust ciphertext");
     assert_eq!(
-        decrypted, plaintext,
-        "reference tool decrypted to different bytes"
+        run(
+            age().args(["-d", "-i"]).arg(identity).arg(container),
+            "Go age decryption",
+        ),
+        PLAINTEXT
     );
+
+    let identity_file = scratch.file("go-identity.txt");
+    let mut generate = keygen();
+    if !pq {
+        generate.arg("-pq=false");
+    }
+    run(
+        generate.arg("-o").arg(&identity_file),
+        "Go age key generation",
+    );
+    let recipient = run(
+        keygen().arg("-y").arg(&identity_file),
+        "Go age identity conversion",
+    );
+    let recipient = std::str::from_utf8(&recipient).expect("Go recipient text");
+    assert!(recipient.starts_with(public_prefix));
+    let key = fs::read_to_string(identity_file).expect("read Go identity");
+    let key = key
+        .lines()
+        .find(|line| line.starts_with(private_prefix))
+        .expect("Go identity has the expected prefix");
+    let identity = AgeIdentity::from_private_key(key).expect("parse Go identity");
+
+    let input = scratch.file("plaintext.txt");
+    fs::write(&input, PLAINTEXT).expect("write plaintext");
+    let mut command = age();
+    if armor {
+        command.arg("-a");
+    }
+    let ciphertext = run(
+        command.arg("-r").arg(recipient.trim()).arg(input),
+        "Go age encryption",
+    );
+    let decrypted = if armor {
+        let text = std::str::from_utf8(&ciphertext).expect("Go armor text");
+        AgeFile::decrypt_armored(text, &[identity])
+    } else {
+        AgeFile::decrypt(&ciphertext, &[identity])
+    }
+    .expect("Rust decryption");
+    assert_eq!(decrypted, PLAINTEXT);
 }
 
 #[test]
-#[ignore = "requires the reference age CLI; run in the interop lane"]
-fn we_decrypt_a_container_the_reference_tool_wrote() {
-    let scratch = Scratch::new("they-write");
-    let key = AgeKey::generate().expect("key");
-    let identity_file = scratch.file("identity.txt");
-    write(&identity_file, key.private_key.as_bytes());
-
-    let plaintext_file = scratch.file("plaintext.txt");
-    let plaintext = b"written by the reference tool, read by neotales-age\n";
-    write(&plaintext_file, plaintext);
-
-    let ciphertext = reference(&[
-        "-r",
-        &key.public_key,
-        plaintext_file.to_str().expect("path"),
-    ]);
-
-    let identity = AgeIdentity::from_private_key(&key.private_key).expect("identity");
-    let decrypted = AgeFile::decrypt(&ciphertext, &[identity]).expect("decrypt");
-
-    assert_eq!(decrypted, plaintext, "we decrypted to different bytes");
+#[ignore = "requires Go age v1.4.0; run in the interop lane"]
+fn default_pq_keys_interoperate_in_both_directions() {
+    key_interop("pq", true, false);
 }
 
 #[test]
-#[ignore = "requires the reference age CLI; run in the interop lane"]
-fn armored_containers_interoperate_in_both_directions() {
-    let scratch = Scratch::new("armored");
-    let key = AgeKey::generate().expect("key");
-    let identity_file = scratch.file("identity.txt");
-    write(&identity_file, key.private_key.as_bytes());
-    let recipient = AgeRecipient::from_public_key(&key.public_key).expect("recipient");
+#[ignore = "requires Go age v1.4.0; run in the interop lane"]
+fn classic_x25519_keys_interoperate_in_both_directions() {
+    key_interop("x25519", false, false);
+}
 
-    // Our armored output, read by the reference tool.
-    let ours = b"armored, written by neotales-age\n";
-    let armored =
-        AgeFile::encrypt_armored(ours, std::slice::from_ref(&recipient)).expect("encrypt armored");
-    let armored_file = scratch.file("container.age");
-    write(&armored_file, armored.as_bytes());
+#[test]
+#[ignore = "requires Go age v1.4.0; run in the interop lane"]
+fn ascii_armor_interoperates_in_both_directions() {
+    key_interop("armor", true, true);
+}
 
-    let decrypted = reference(&[
-        "-d",
-        "-i",
-        identity_file.to_str().expect("path"),
-        armored_file.to_str().expect("path"),
-    ]);
-    assert_eq!(decrypted, ours, "reference tool did not read our armor");
+/// Go age reads passphrases from a terminal. Wait for each prompt before
+/// replying through a PTY, and keep the binary input and output off the PTY.
+fn run_passphrase(scratch: &Scratch, mode: &str, prompts: &[&str]) -> Vec<u8> {
+    let input = scratch.file("passphrase-input");
+    let output = scratch.file("passphrase-output");
+    let mut child = Command::new("timeout")
+        .args([
+            "--kill-after=5s",
+            "90s",
+            "script",
+            "--quiet",
+            "--return",
+            "--echo",
+            "never",
+            "--command",
+            r#"exec "$AGE_BIN" "$AGE_MODE" -o "$AGE_OUTPUT" "$AGE_INPUT""#,
+            "/dev/null",
+        ])
+        .env("SHELL", "sh")
+        .env("AGE_BIN", binary("AGE_BIN", "age"))
+        .env("AGE_MODE", mode)
+        .env("AGE_INPUT", input)
+        .env("AGE_OUTPUT", &output)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start Go age in a PTY (requires GNU timeout and util-linux script)");
 
-    // The reference tool's armored output, read by us.
-    let theirs = b"armored, written by the reference tool\n";
-    let plaintext_file = scratch.file("plaintext.txt");
-    write(&plaintext_file, theirs);
-    let their_armored = reference(&[
-        "-a",
-        "-r",
-        &key.public_key,
-        plaintext_file.to_str().expect("path"),
-    ]);
-    let their_armored = String::from_utf8(their_armored).expect("armor is utf-8");
+    let mut input = child.stdin.take().expect("PTY input");
+    let mut terminal = BufReader::new(child.stdout.take().expect("PTY output"));
+    let exchange = (|| {
+        let mut text = Vec::new();
+        for prompt in prompts {
+            loop {
+                text.clear();
+                if terminal.read_until(b':', &mut text)? == 0 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                if text.ends_with(prompt.as_bytes()) {
+                    break;
+                }
+            }
+            writeln!(input, "{PASSPHRASE}")?;
+        }
+        Ok(())
+    })();
+    drop(input);
+    io::copy(&mut terminal, &mut io::sink()).expect("drain PTY output");
+    let status = child.wait().expect("wait for Go age");
+    assert!(
+        status.success(),
+        "Go age passphrase mode {mode} failed ({status})"
+    );
+    exchange.expect("complete Go age prompt exchange");
+    fs::read(output).expect("read Go age output")
+}
 
-    let identity = AgeIdentity::from_private_key(&key.private_key).expect("identity");
-    let decrypted = AgeFile::decrypt_armored(&their_armored, &[identity]).expect("decrypt armored");
-    assert_eq!(decrypted, theirs, "we did not read their armor");
+#[test]
+#[ignore = "requires Go age v1.4.0 and a PTY; run in the interop lane"]
+fn scrypt_passphrases_interoperate_in_both_directions() {
+    let rust = Scratch::new("rust-scrypt");
+    let recipient = AgeRecipient::from_passphrase(PASSPHRASE, 10).expect("scrypt recipient");
+    let ciphertext = AgeFile::encrypt(PLAINTEXT, &[recipient]).expect("Rust scrypt encryption");
+    fs::write(rust.file("passphrase-input"), ciphertext).expect("write Rust ciphertext");
+    assert_eq!(
+        run_passphrase(&rust, "-d", &["Enter passphrase:"]),
+        PLAINTEXT
+    );
+
+    let go = Scratch::new("go-scrypt");
+    fs::write(go.file("passphrase-input"), PLAINTEXT).expect("write plaintext");
+    let ciphertext = run_passphrase(
+        &go,
+        "-p",
+        &[
+            "Enter passphrase (leave empty to autogenerate a secure one):",
+            "Confirm passphrase:",
+        ],
+    );
+    let identity = AgeIdentity::from_passphrase(PASSPHRASE).expect("scrypt identity");
+    assert_eq!(
+        AgeFile::decrypt(&ciphertext, &[identity]).expect("Rust scrypt decryption"),
+        PLAINTEXT
+    );
 }

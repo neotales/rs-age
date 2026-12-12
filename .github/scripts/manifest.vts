@@ -1,4 +1,4 @@
-import { readTextFile } from "vael:fs";
+import { readTextFileSync } from "vael:fs";
 import { parseToml, type TomlTable } from "./toml.vts";
 
 function isPlainObject(value: unknown): value is TomlTable {
@@ -9,7 +9,7 @@ function isPlainObject(value: unknown): value is TomlTable {
  * Reads `[package].version` from `Cargo.toml` and returns it, or `null` if invalid.
  */
 export function readPackageVersion(manifestPath = "Cargo.toml"): string | null {
-  const manifest = parseToml(readTextFile(manifestPath));
+  const manifest = parseToml(readTextFileSync(manifestPath));
   const pkg = manifest.package;
   if (!isPlainObject(pkg)) {
     console.error("Cargo.toml has no [package] table");

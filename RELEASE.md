@@ -1,27 +1,15 @@
 # Releasing
 
-Publishing runs from `release.yml`. It is driven by a tag and it authenticates
+Publishing runs from `release.yml` on a push to a `v*` tag. It authenticates
 with a short-lived crates.io token obtained over OIDC. There is no
 `CARGO_REGISTRY_TOKEN` secret in this repository.
 
 ## The version rule
 
-The tag is `v` plus the version in `Cargo.toml`. Tag `v0.3.1` publishes the
-crate only if `Cargo.toml` says `version = "0.3.1"`. The `version` job fails the
-run otherwise, so a tag can never publish a version that differs from what is in
-the tree.
-
-Bump the version, commit, push, then tag that commit:
-
-```sh
-cargo publish --dry-run
-git tag v0.3.1
-git push origin dev
-git push origin v0.3.1
-```
-
-The one exception is a new crate's first version, which is uploaded by hand and
-never from a tag. That is the next section.
+The tag is `v` plus the version in `Cargo.toml`. Both `version` and `publish`
+require a `push` event and a ref starting with `refs/tags/v`. The `version`
+job fails if the tag and manifest version disagree. Publishing requires both
+the version check and the pre-publish checks to pass.
 
 ## First publish of a new crate
 
@@ -33,17 +21,14 @@ The first version of a new crate is `0.0.0-alpha.0`. Not `0.0.0-alpha.1` and
 not `0.1.0`. The first upload is manual, and a manual upload needs a version
 nothing else has claimed.
 
-The first upload goes through `/home/dev/work/rs/publish.sh <dir>`. That script
-lives beside this folder, in `~/work/rs`, and is deliberately not copied into
-the crate repository: it is how the first version of every crate is uploaded,
-not part of any one crate.
+The first upload uses the shared `publish.sh` helper from the Rust workspace.
 
 1. Set `version = "0.0.0-alpha.0"` in `Cargo.toml`, commit it, and leave the
    working tree clean. Do not publish from a tree with uncommitted changes.
-2. Run the script with the crate's directory:
+2. From the Rust workspace root, run the helper with the crate directory:
 
    ```sh
-   ~/work/rs/publish.sh <dir>
+   ./publish.sh <crate-directory>
    ```
 
    The script reads the token itself and passes it to `cargo` through the
@@ -59,30 +44,33 @@ not part of any one crate.
 4. Bump to the next version and let tags take over. Do not run `publish.sh`
    for this crate again.
 
-The release run for that first version fails, because the version it would
-publish is already uploaded. The tag is provenance for the first version, not
-its publish trigger. Every later version publishes from its `v*` tag.
+The tag records provenance for the first version. The publish job skips a
+version that is already on crates.io.
 
 If the crate name is taken on crates.io by someone else, stop. A rename is a
 different repository setup, not a flag.
 
-`cargo package` includes every tracked file, so `.github/` and `RELEASE.md`
-ship inside the published crate unless the manifest excludes them. That is
-harmless. Exclude them if package size matters. The README style guide lives
-at `~/work/rs/README.STYLE.md` and is not part of a crate.
+The manifest excludes `.github/`, `AGENTS.md`, and `RELEASE.md` from the
+package. Keep `tests/cctv.rs` and its `tests/data/cctv` fixtures together.
 
 ## Later releases
 
 1. Bump the version in `Cargo.toml` and commit it. `Cargo.lock` is committed on
    purpose, so run `cargo build` and commit the updated lockfile with it. The
    lockfile is what the scheduled audit checks.
-2. Push the commit.
-3. Tag it `vX.Y.Z` and push the tag.
-4. The workflow runs the checks, then `cargo publish --dry-run`, then publishes
-   with a token minted for that run.
+2. Run `cargo publish --dry-run --locked` on the clean commit, then push the commit.
+3. Create and push an annotated tag. For example, for `version = "0.1.0"`:
+
+   ```sh
+   git tag -a v0.1.0 -m "v0.1.0"
+   git push origin v0.1.0
+   ```
+
+4. The workflow runs the checks and `cargo publish --dry-run --locked`, then
+   publishes with a token minted for that run.
 
 A manual run, `workflow_dispatch`, runs the checks and the dry run only. It
-never publishes, whatever branch it is started from.
+never publishes, including when started from a tag.
 
 After the manual first upload is done, switch the crate to Trusted Publishing
 Only mode on crates.io. That rejects token publishes everywhere, so a token
@@ -102,7 +90,7 @@ cannot publish this crate later.
 
 | Symptom | Cause |
 | --- | --- |
-| `version` job: tag does not match `vX.Y.Z` | `Cargo.toml` version and the tag disagree. Delete the tag, fix, re-tag. |
+| `version` job: tag does not match `vX.Y.Z` | `Cargo.toml` version and the tag disagree. Leave the pushed tag in place and release from a correctly versioned commit and matching tag. |
 | Publish job: OIDC exchange fails | The crate does not exist yet, or the trusted publisher does not match: wrong repository, wrong workflow filename, or an environment name that is set on one side and not the other. |
 | Publish job: version already uploaded | The version was published before, usually by the manual first release. Bump the version. |
 | Publish job: `cargo publish` rejects the token | Trusted Publishing Only mode is on and the crate has no trusted publisher configured. |

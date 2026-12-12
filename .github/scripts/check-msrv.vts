@@ -8,7 +8,7 @@ interface CargoMetadata {
 }
 
 function main(): number {
-  const output = execSync(["cargo", "metadata", "--no-deps", "--format-version", "1"], {
+  const output = execSync(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], {
     stdout: "piped",
     stderr: "inherit",
   });

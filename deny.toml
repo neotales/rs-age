@@ -1,10 +1,7 @@
 # Supply chain policy for one crate.
 #
-# Copied from the plab rs-lib workspace with the two RUSTSEC ignores removed.
-# Those entries name neotales-x509 and neotales-docker-compose, which are not in
-# this repository, so keeping them here would pre-approve an advisory for a
-# crate that may later pull the same dependency for a different reason. An
-# ignore belongs in the repository it was reasoned about.
+# neotales-x509 is a direct dependency and is checked without inherited
+# advisory ignores. An ignore belongs in the repository that justified it.
 #
 # If this crate needs an ignore, add it here with a reason and a delete
 # condition, and never as a way to make a red build green. `cargo audit` reads

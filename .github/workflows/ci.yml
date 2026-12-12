@@ -44,20 +44,49 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Test
-        run: cargo test --all-targets --all-features
+        run: cargo test --locked --all-targets --all-features
 
       # `--all-targets` does not include doctests, and the README is a doctest
       # through `#![doc = include_str!("../README.md")]`, so this is a separate step.
       - name: Doctests
-        run: cargo test --doc --all-features
+        run: cargo test --locked --doc --all-features
 
       - name: Documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --all-features --no-deps
+        run: cargo doc --locked --all-features --no-deps
+
+  interop:
+    name: Go age v1.4.0 interop
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: interop
+
+      - name: Install Go age v1.4.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/age-v1.4.0-linux-amd64.tar.gz"
+          bin_dir="${RUNNER_TEMP}/age/bin"
+          curl -fsSL -o "$archive" \
+            https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz
+          echo "63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd  $archive" | sha256sum -c -
+          mkdir -p "$bin_dir"
+          tar -xzf "$archive" -C "$bin_dir" --strip-components=1 age/age age/age-keygen
+          test "$("$bin_dir/age" --version)" = v1.4.0
+          test "$("$bin_dir/age-keygen" --version)" = v1.4.0
+          printf 'AGE_BIN=%s/age\nAGE_KEYGEN_BIN=%s/age-keygen\n' "$bin_dir" "$bin_dir" >> "$GITHUB_ENV"
+
+      - name: Test interoperability
+        run: cargo test --locked --test interop -- --ignored
 
   msrv:
     name: msrv
@@ -79,7 +108,7 @@ jobs:
         run: vjs .github/scripts/check-msrv.vts
 
       - name: Test on the minimum supported Rust version
-        run: cargo test --all-targets --all-features
+        run: cargo test --locked --all-targets --all-features
 
       - name: Doctests on the minimum supported Rust version
-        run: cargo test --doc --all-features
+        run: cargo test --locked --doc --all-features
