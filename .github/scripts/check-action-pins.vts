@@ -1,18 +1,21 @@
-import { isdirSync, readdirSync, readTextFileSync } from "vael:fs";
+import { isNotFoundError, readdirSync, readTextFileSync, statSync } from "vael:fs";
 import { posix as path } from "vael:path";
 import process from "node:process";
 
 const SHA_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$/;
-const USE_RE = /^\s*(?:-\s+)?uses:\s*(.+?)\s*$/;
+const DOCKER_DIGEST_RE = /^docker:\/\/[^\s@]+@sha256:[0-9a-fA-F]{64}$/;
+const IMAGE_DIGEST_RE = /^(?:docker:\/\/)?[^\s@]+@sha256:[0-9a-fA-F]{64}$/;
+// Source check for literal uses and image keys in block and flow mappings, not
+// a YAML parser. Keep the reference on the same line as the key.
+const LINE_RE =
+  /(?<key>(?:^\s*(?:-\s+)?|[{,]\s*)(?:uses|'uses'|"uses"|image|'image'|"image")\s*:\s*)|"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|(?<!\S)#(?<comment>.*)/g;
+const REFERENCE_RE = /^(?:"([^"]*)"|'([^']*)'|([^\s,{}]+))\s*(?=$|[,}])/;
 
 function collectYamlFiles(rootDir: string): string[] {
   const files: string[] = [];
 
   function walk(dir: string): void {
-    const entries = Array.from(readdirSync(dir)).sort((a, b) =>
-      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-    );
-    for (const entry of entries) {
+    for (const entry of readdirSync(dir)) {
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory) {
         walk(fullPath);
@@ -25,9 +28,17 @@ function collectYamlFiles(rootDir: string): string[] {
     }
   }
 
-  if (isdirSync(rootDir)) {
-    walk(rootDir);
+  try {
+    if (!statSync(rootDir).isDirectory) {
+      return files;
+    }
+  } catch (error) {
+    if (isNotFoundError(error)) {
+      return files;
+    }
+    throw error;
   }
+  walk(rootDir);
   return files.sort();
 }
 
@@ -44,46 +55,50 @@ function main(): number {
   for (const filePath of files) {
     const lines = readTextFileSync(filePath).split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
-      const number = i + 1;
-      const match = USE_RE.exec(lines[i]!);
-      if (!match) {
-        continue;
-      }
-
-      const raw = match[1]!;
-      const hashIdx = raw.indexOf("#");
-      const valueRaw = hashIdx === -1 ? raw : raw.slice(0, hashIdx);
-      const commentRaw = hashIdx === -1 ? "" : raw.slice(hashIdx + 1);
-      const value = valueRaw.trim().replace(/^['"]+|['"]+$/g, "");
-      const comment = commentRaw.trim();
-
-      if (value.startsWith("./")) {
-        continue;
-      }
-      if (value.startsWith("docker://")) {
-        if (!value.includes("@sha256:")) {
+      const location = `${filePath}:${i + 1}`;
+      const line = lines[i]!;
+      // Skip quoted scalars before looking for flow keys or a trailing comment.
+      const tokens = [...line.matchAll(LINE_RE)];
+      const last = tokens.at(-1);
+      const comment = last?.groups?.comment?.trim();
+      const source = comment === undefined ? line : line.slice(0, last!.index);
+      for (const match of tokens) {
+        if (!match.groups?.key) continue;
+        const isImage = /\bimage\b/.test(match.groups.key);
+        const reference = REFERENCE_RE.exec(source.slice(match.index! + match[0].length));
+        if (!reference) {
           errors.push(
-            `${filePath}:${number}: ${value} is an image reference without an @sha256 digest`,
+            `${location}: ${isImage ? "image" : "uses"} must have a literal ${isImage ? "image" : "action or image"} reference on the same line`,
           );
+          continue;
         }
-        continue;
-      }
-      if (value.startsWith(".")) {
-        errors.push(
-          `${filePath}:${number}: ${value} is a local path but does not start with ./`,
-        );
-        continue;
-      }
-
-      pins += 1;
-      if (!SHA_RE.test(value)) {
-        errors.push(
-          `${filePath}:${number}: ${value} is not pinned to a 40-character commit SHA`,
-        );
-        continue;
-      }
-      if (!comment) {
-        errors.push(`${filePath}:${number}: ${value} has no trailing version comment`);
+        const value = reference[1] ?? reference[2] ?? reference[3]!;
+        if (isImage) {
+          pins += 1;
+          if (!IMAGE_DIGEST_RE.test(value)) {
+            errors.push(
+              `${location}: image reference must end in @sha256: and 64 hexadecimal digits`,
+            );
+          }
+          continue;
+        }
+        if (value.startsWith("./")) continue;
+        if (value.startsWith(".")) {
+          errors.push(`${location}: local uses path must start with ./`);
+          continue;
+        }
+        pins += 1;
+        if (value.startsWith("docker://")) {
+          if (!DOCKER_DIGEST_RE.test(value)) {
+            errors.push(
+              `${location}: image reference must end in @sha256: and 64 hexadecimal digits`,
+            );
+          }
+        } else if (!SHA_RE.test(value)) {
+          errors.push(`${location}: action reference is not pinned to a 40-character commit SHA`);
+        } else if (!comment) {
+          errors.push(`${location}: pinned action has no trailing version comment`);
+        }
       }
     }
   }

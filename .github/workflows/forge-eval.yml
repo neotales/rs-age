@@ -1,0 +1,116 @@
+name: forge-eval
+
+# Experimental cross-OS evaluation of 0xtlt/forge (v0.2.3).
+# Non-blocking: never replaces LLVM cargo in required CI or release gates.
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forge-eval-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  FORGE_VERSION: v0.2.3
+
+jobs:
+  forge-test:
+    name: forge (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            archive: forge-v0.2.3-x86_64-unknown-linux-gnu.tar.gz
+            sha256: 6939a0acb84feeb51ce298de09a2f07b8b926da27bd9021d62ca0ac027f6b432
+            exe: forge
+          - os: macos-latest
+            archive: forge-v0.2.3-aarch64-apple-darwin.tar.gz
+            sha256: 9fd8a1cf9aa30a39a19396dcbc19ee9ab36ffb41aff7a52450598f945d1fffb6
+            exe: forge
+          - os: windows-latest
+            archive: forge-v0.2.3-x86_64-pc-windows-msvc.tar.gz
+            sha256: de69e94701b5cf0fde3437d897d19e08cc676c703d3a9f62cef120362ea42b91
+            exe: forge.exe
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Download and verify Forge
+        shell: bash
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          EXPECTED_SHA256: ${{ matrix.sha256 }}
+          EXE: ${{ matrix.exe }}
+        run: |
+          set -euo pipefail
+          install_dir="${RUNNER_TEMP}/forge-eval"
+          mkdir -p "${install_dir}/bin" "${install_dir}/store" "${install_dir}/target"
+          url="https://github.com/0xtlt/forge/releases/download/${FORGE_VERSION}/${ARCHIVE}"
+          archive_path="${install_dir}/${ARCHIVE}"
+
+          curl --fail --silent --show-error --location --retry 3 --output "${archive_path}" "${url}"
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual_sha256="$(sha256sum "${archive_path}" | awk '{print $1}')"
+          else
+            actual_sha256="$(shasum -a 256 "${archive_path}" | awk '{print $1}')"
+          fi
+          if [ "${actual_sha256}" != "${EXPECTED_SHA256}" ]; then
+            echo "::error::SHA-256 mismatch for ${ARCHIVE}: expected ${EXPECTED_SHA256}, got ${actual_sha256}"
+            exit 1
+          fi
+
+          tar -xzf "${archive_path}" -C "${install_dir}/bin"
+          rm -f "${archive_path}"
+
+          if [ ! -f "${install_dir}/bin/bin/${EXE}" ]; then
+            echo "::error::expected Forge binary not found at ${install_dir}/bin/bin/${EXE}"
+            ls -la "${install_dir}/bin"
+            exit 1
+          fi
+
+          echo "${install_dir}/bin/bin" >> "${GITHUB_PATH}"
+          echo "FORGE_STORE_DIR=${install_dir}/store" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${install_dir}/target" >> "${GITHUB_ENV}"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            echo "FORGE_EXPERIMENTAL_WINDOWS=1" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Forge version
+        shell: bash
+        run: forge --version
+
+      - name: Test (no default features)
+        shell: bash
+        run: forge test --locked --all-targets --no-default-features
+
+      - name: Test (all features)
+        shell: bash
+        run: forge test --locked --all-targets --all-features
+
+      - name: Doctests (no default features)
+        shell: bash
+        run: forge test --locked --doc --no-default-features
+
+      - name: Doctests (all features)
+        shell: bash
+        run: forge test --locked --doc --all-features
