@@ -80,7 +80,7 @@ jobs:
             exit 1
           fi
 
-          tar -xzf "${archive_path}" -C "${install_dir}/bin"
+          (cd "${install_dir}" && tar -xzf "${ARCHIVE}" -C bin)
           rm -f "${archive_path}"
 
           if [ ! -f "${install_dir}/bin/bin/${EXE}" ]; then
