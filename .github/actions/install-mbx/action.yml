@@ -56,7 +56,7 @@ runs:
           tar -xzf "${archive}" -C "${bin_dir}" mbx
           chmod +x "${bin_dir}/mbx"
         else
-          unzip -q -o "${archive}" mbx.exe -d "${bin_dir}"
+          powershell.exe -NoProfile -Command "Expand-Archive -Force -Path '${archive}' -DestinationPath '${bin_dir}'"
         fi
         rm -f "${archive}"
 

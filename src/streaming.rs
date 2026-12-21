@@ -1508,10 +1508,7 @@ fn encrypt_chunk(
     is_final: bool,
     chunk: &mut Vec<u8>,
 ) -> Result<()> {
-    let mut nonce = [0u8; 12];
-    build_chunk_nonce(counter, is_final, &mut nonce);
-    let nonce = Nonce::try_from(&nonce[..])
-        .map_err(|_| AgeError::Crypto("ChaCha20-Poly1305 nonce length"))?;
+    let nonce = Nonce::from(build_chunk_nonce(counter, is_final));
     cipher
         .encrypt_in_place(&nonce, b"", chunk)
         .map_err(|_| AgeError::Crypto("ChaCha20-Poly1305 encryption"))
@@ -1527,19 +1524,16 @@ fn decrypt_chunk(
         return false;
     };
     let (body, tag) = ciphertext.split_at_mut(tag_offset);
-    let mut nonce = [0u8; 12];
-    build_chunk_nonce(counter, is_final, &mut nonce);
-    let nonce = Nonce::from(nonce);
+    let nonce = Nonce::from(build_chunk_nonce(counter, is_final));
     let tag = chacha20poly1305::Tag::try_from(&*tag).expect("fixed tag length");
     cipher
         .decrypt_inout_detached(&nonce, b"", body.into(), &tag)
         .is_ok()
 }
 
-pub(crate) fn build_chunk_nonce(counter: u64, is_final: bool, nonce: &mut [u8; 12]) {
-    nonce.fill(0);
-    nonce[3..11].copy_from_slice(&counter.to_be_bytes());
-    nonce[11] = u8::from(is_final);
+pub(crate) fn build_chunk_nonce(counter: u64, is_final: bool) -> [u8; 12] {
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = counter.to_be_bytes();
+    [0, 0, 0, b0, b1, b2, b3, b4, b5, b6, b7, u8::from(is_final)]
 }
 
 fn read_stream_header(

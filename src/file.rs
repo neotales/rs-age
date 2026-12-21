@@ -857,11 +857,14 @@ mod tests {
 
     #[test]
     fn stream_nonce_is_three_zeroes_big_endian_counter_and_final_flag() {
-        let mut nonce = [0xff; 12];
-        build_chunk_nonce(0x0102_0304_0506_0708, false, &mut nonce);
-        assert_eq!(nonce, [0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0]);
-        build_chunk_nonce(0x0102_0304_0506_0708, true, &mut nonce);
-        assert_eq!(nonce, [0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 1]);
+        assert_eq!(
+            build_chunk_nonce(0x0102_0304_0506_0708, false),
+            [0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0]
+        );
+        assert_eq!(
+            build_chunk_nonce(0x0102_0304_0506_0708, true),
+            [0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 1]
+        );
     }
 
     #[test]
@@ -920,9 +923,7 @@ mod tests {
                 .expect("payload key"),
         );
         let cipher = ChaCha20Poly1305::new_from_slice(&payload_key[..]).expect("cipher");
-        let mut chunk_nonce = [0u8; 12];
-        build_chunk_nonce(1, true, &mut chunk_nonce);
-        let nonce = Nonce::try_from(&chunk_nonce[..]).expect("chunk nonce");
+        let nonce = Nonce::from(build_chunk_nonce(1, true));
         let empty_final = cipher.encrypt(&nonce, &[] as &[u8]).expect("empty final");
         let mut malformed = encrypted[..first_chunk_end].to_vec();
         malformed.extend_from_slice(&empty_final);
@@ -947,9 +948,7 @@ mod tests {
                 .expect("payload key"),
         );
         let cipher = ChaCha20Poly1305::new_from_slice(&payload_key[..]).expect("cipher");
-        let mut chunk_nonce = [0u8; 12];
-        build_chunk_nonce(0, false, &mut chunk_nonce);
-        let nonce = Nonce::try_from(&chunk_nonce[..]).expect("chunk nonce");
+        let nonce = Nonce::from(build_chunk_nonce(0, false));
         let nonfinal = cipher
             .encrypt(&nonce, plaintext.as_slice())
             .expect("non-final chunk");
