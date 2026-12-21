@@ -3,28 +3,29 @@
 use std::{
     borrow::Cow,
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, Write},
+    io::{self, BufReader, Read, Seek, Write},
     path::Path,
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::{
-    AgeArmor, AgeArmorReader, AgeDecryptReader, AgeEncryptReader, AgeIdentity, AgeReadOptions,
-    AgeRecipient,
+    AgeArmor, AgeArmorReader, AgeArmorWriter, AgeDecryptReader, AgeEncryptReader, AgeIdentity,
+    AgeReadOptions, AgeRecipient,
     codec::{
         ARMOR_PROBE_BYTES, STREAM_CHUNK_SIZE, STREAM_NONCE_SIZE, STREAM_TAG_LENGTH,
         maximum_armored_characters, starts_with_begin_marker,
     },
     crypto::{hkdf_sha256, random_array},
     error::{AgeError, Result},
-    header::{build_header, parse_header},
-    streaming::{age_error_into_io, require_identities, unwrap_file_key, unwrap_with_identities},
+    header::{ParsedHeader, build_header, parse_header},
+    streaming::{
+        encrypt_slice_into, read_stream_header, require_identities, unwrap_file_key,
+        unwrap_with_identities,
+    },
 };
 
 const PAYLOAD_NONCE_LENGTH: usize = STREAM_NONCE_SIZE;
-const ARMOR_BINARY_LINE_LENGTH: usize = 48;
 
 /// Unauthenticated syntactic classification of recipient stanza names.
 ///
@@ -75,10 +76,8 @@ impl AgeFile {
             .iter()
             .map(|recipient| recipient.wrap(&file_key[..]))
             .collect::<Result<Vec<_>>>()?;
-        let header = build_header(&stanzas, &file_key[..])?;
-        let mut output = Vec::new();
-        output.write_all(&header).map_err(AgeError::from)?;
-        encrypt_payload(&mut io::Cursor::new(plaintext), &mut output, &file_key[..])?;
+        let mut output = build_header(&stanzas, &file_key[..])?;
+        encrypt_slice_into(plaintext, &file_key[..], &mut output)?;
         Ok(output)
     }
 
@@ -121,10 +120,8 @@ impl AgeFile {
         if !labels_match {
             return Err(AgeError::InvalidKey("incompatible age recipient labels"));
         }
-        let header = build_header(&stanzas, &file_key[..])?;
-        let mut output = Vec::new();
-        output.write_all(&header).map_err(AgeError::from)?;
-        encrypt_payload(&mut io::Cursor::new(plaintext), &mut output, &file_key[..])?;
+        let mut output = build_header(&stanzas, &file_key[..])?;
+        encrypt_slice_into(plaintext, &file_key[..], &mut output)?;
         Ok(output)
     }
 
@@ -145,10 +142,11 @@ impl AgeFile {
         ensure_distinct_paths(input_path, output_path)?;
         let mut input = File::open(input_path).map_err(AgeError::from)?;
         let (temporary_path, mut output) = create_temporary_output(output_path)?;
-        let result = Self::encrypt_reader(&mut input, &mut output, recipients).and_then(|()| {
-            output.sync_all().map_err(AgeError::from)?;
-            std::fs::rename(&temporary_path, output_path).map_err(AgeError::from)
-        });
+        let result = Self::encrypt_reader(&mut input, &mut output, recipients)
+            .and_then(|()| output.sync_all().map_err(AgeError::from));
+        drop(output);
+        let result = result
+            .and_then(|()| std::fs::rename(&temporary_path, output_path).map_err(AgeError::from));
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary_path);
         }
@@ -170,6 +168,30 @@ impl AgeFile {
         output_path: impl AsRef<Path>,
         identities: &[AgeIdentity],
     ) -> Result<()> {
+        Self::decrypt_file_with_options(
+            input_path,
+            output_path,
+            identities,
+            AgeReadOptions::default(),
+        )
+    }
+
+    /// Incrementally decrypts a binary or armored age file with explicit
+    /// resource limits into a temporary file, replacing the destination only
+    /// after successful EOF and sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgeError`] for invalid limits, path/I/O failures, malformed
+    /// input, no matching identity, limit violations, or authentication
+    /// failure.
+    pub fn decrypt_file_with_options(
+        input_path: impl AsRef<Path>,
+        output_path: impl AsRef<Path>,
+        identities: &[AgeIdentity],
+        options: AgeReadOptions,
+    ) -> Result<()> {
+        let options = options.validate()?;
         require_identities(identities)?;
         let input_path = input_path.as_ref();
         let output_path = output_path.as_ref();
@@ -182,10 +204,11 @@ impl AgeFile {
         input.rewind()?;
         let (temporary_path, mut output) = create_temporary_output(output_path)?;
         let decrypted = if starts_with_begin_marker(&probe) {
-            AgeDecryptReader::new(AgeArmorReader::new(input), identities)
+            AgeArmorReader::new_with_options(input, options)
+                .and_then(|armor| AgeDecryptReader::new_with_options(armor, identities, options))
                 .and_then(|mut reader| io::copy(&mut reader, &mut output).map_err(AgeError::from))
         } else {
-            AgeDecryptReader::new(input, identities)
+            AgeDecryptReader::new_with_options(input, identities, options)
                 .and_then(|mut reader| io::copy(&mut reader, &mut output).map_err(AgeError::from))
         };
         let synced = decrypted.and_then(|_| output.sync_all().map_err(AgeError::from));
@@ -253,6 +276,9 @@ impl AgeFile {
 
     /// Inspects an age file header using explicit read limits.
     ///
+    /// For armored inputs, only the header prefix is decoded incrementally
+    /// rather than buffering the entire payload.
+    ///
     /// # Errors
     ///
     /// Returns [`AgeError`] when limits are invalid or the armor/header is malformed.
@@ -261,53 +287,55 @@ impl AgeFile {
         options: AgeReadOptions,
     ) -> Result<HeaderInspection> {
         let options = options.validate()?;
-        let binary = if starts_with_begin_marker(ciphertext) {
-            let armored = std::str::from_utf8(ciphertext)
-                .map_err(|_| AgeError::InvalidFormat("armor is not UTF-8"))?;
-            Cow::Owned(AgeArmor::decode_with_options(armored, options)?)
+        let parsed = if starts_with_begin_marker(ciphertext) {
+            let armor = AgeArmorReader::new_with_options(ciphertext, options)?;
+            let mut buffered = BufReader::with_capacity(4096, armor);
+            let (parsed, _) = read_stream_header(&mut buffered, options)?;
+            parsed
         } else {
-            Cow::Borrowed(ciphertext)
+            let (parsed, _) = parse_header(ciphertext, options)?;
+            parsed
         };
-        let (parsed, _) = parse_header(binary.as_ref(), options)?;
-        reject_mixed_scrypt(&parsed.stanzas)?;
-        let stanza_types: Vec<String> = parsed
-            .stanzas
-            .iter()
-            .map(|stanza| stanza.r#type.clone())
-            .collect();
-        let mut saw_pq = false;
-        let mut saw_classic = false;
-        let mut saw_unknown = false;
-        for kind in &stanza_types {
-            match kind.as_str() {
-                "mlkem768x25519"
-                | "mlkem768p256tag"
-                | "mlkem768p256tagv2"
-                | "scrypt"
-                | "age-encryption.org/fido2prf"
-                | "fido"
-                | "sntrup761x25519" => {
-                    saw_pq = true;
-                }
-                "X25519" | "ssh-ed25519" | "ssh-rsa" | "p256tag" | "p256tagv2" | "piv-p256"
-                | "tpm-ecc" | "tlock" | "ledger-k256" | "gpg-v1" | "resign-pkesk-v1" => {
-                    saw_classic = true;
-                }
-                other if other.ends_with("-grease") => {}
-                _ => saw_unknown = true,
-            }
-        }
-        let post_quantum = if saw_classic {
-            PostQuantumStatus::No
-        } else if saw_unknown || !saw_pq {
-            PostQuantumStatus::Unknown
+        classify_header(&parsed)
+    }
+
+    /// Inspects a binary or armored age file on disk without buffering its
+    /// payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgeError`] for path/I/O failures or malformed armor/headers.
+    pub fn inspect_file(path: impl AsRef<Path>) -> Result<HeaderInspection> {
+        Self::inspect_file_with_options(path, AgeReadOptions::default())
+    }
+
+    /// Inspects a binary or armored age file on disk with explicit read limits
+    /// without buffering its payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgeError`] for invalid limits, path/I/O failures, limit
+    /// violations, or malformed armor/headers.
+    pub fn inspect_file_with_options(
+        path: impl AsRef<Path>,
+        options: AgeReadOptions,
+    ) -> Result<HeaderInspection> {
+        let options = options.validate()?;
+        let mut input = File::open(path.as_ref()).map_err(AgeError::from)?;
+        let mut probe = Vec::new();
+        (&mut input)
+            .take(ARMOR_PROBE_BYTES as u64)
+            .read_to_end(&mut probe)?;
+        input.rewind()?;
+        let (parsed, _) = if starts_with_begin_marker(&probe) {
+            let armor = AgeArmorReader::new_with_options(input, options)?;
+            let mut buffered = BufReader::with_capacity(4096, armor);
+            read_stream_header(&mut buffered, options)?
         } else {
-            PostQuantumStatus::Yes
+            let mut buffered = BufReader::with_capacity(4096, input);
+            read_stream_header(&mut buffered, options)?
         };
-        Ok(HeaderInspection {
-            stanza_types,
-            post_quantum,
-        })
+        classify_header(&parsed)
     }
 
     /// Decrypts binary or automatically detected ASCII-armored bytes.
@@ -453,7 +481,7 @@ impl AgeFile {
             .map(|recipient| recipient.wrap(&file_key[..]))
             .collect::<Result<Vec<_>>>()?;
         let header = build_header(&stanzas, &file_key[..])?;
-        let mut armor = ArmorWriter::new(output);
+        let mut armor = AgeArmorWriter::new(&mut *output);
         armor.write_all(&header).map_err(AgeError::from)?;
         encrypt_payload(input, &mut armor, &file_key[..])?;
         armor.finish()
@@ -705,6 +733,48 @@ fn encrypt_payload<R: Read, W: Write>(
     Ok(())
 }
 
+fn classify_header(parsed: &ParsedHeader) -> Result<HeaderInspection> {
+    reject_mixed_scrypt(&parsed.stanzas)?;
+    let stanza_types: Vec<String> = parsed
+        .stanzas
+        .iter()
+        .map(|stanza| stanza.r#type.clone())
+        .collect();
+    let mut saw_pq = false;
+    let mut saw_classic = false;
+    let mut saw_unknown = false;
+    for kind in &stanza_types {
+        match kind.as_str() {
+            "mlkem768x25519"
+            | "mlkem768p256tag"
+            | "mlkem768p256tagv2"
+            | "scrypt"
+            | "age-encryption.org/fido2prf"
+            | "fido"
+            | "sntrup761x25519" => {
+                saw_pq = true;
+            }
+            "X25519" | "ssh-ed25519" | "ssh-rsa" | "p256tag" | "p256tagv2" | "piv-p256"
+            | "tpm-ecc" | "tlock" | "ledger-k256" | "gpg-v1" | "resign-pkesk-v1" => {
+                saw_classic = true;
+            }
+            other if other.ends_with("-grease") => {}
+            _ => saw_unknown = true,
+        }
+    }
+    let post_quantum = if saw_classic {
+        PostQuantumStatus::No
+    } else if saw_unknown || !saw_pq {
+        PostQuantumStatus::Unknown
+    } else {
+        PostQuantumStatus::Yes
+    };
+    Ok(HeaderInspection {
+        stanza_types,
+        post_quantum,
+    })
+}
+
 fn read_bounded(input: &mut impl Read, maximum: usize) -> Result<Vec<u8>> {
     let maximum_u64 = u64::try_from(maximum).unwrap_or(u64::MAX);
     let mut limited = input.take(maximum_u64.saturating_add(1));
@@ -714,108 +784,6 @@ fn read_bounded(input: &mut impl Read, maximum: usize) -> Result<Vec<u8>> {
         return Err(AgeError::LimitExceeded("input is too large"));
     }
     Ok(bytes)
-}
-
-struct ArmorWriter<'a, W: Write> {
-    inner: &'a mut W,
-    pending: [u8; ARMOR_BINARY_LINE_LENGTH],
-    pending_length: usize,
-    started: bool,
-    completed: bool,
-}
-
-impl<'a, W: Write> ArmorWriter<'a, W> {
-    fn new(inner: &'a mut W) -> Self {
-        Self {
-            inner,
-            pending: [0u8; ARMOR_BINARY_LINE_LENGTH],
-            pending_length: 0,
-            started: false,
-            completed: false,
-        }
-    }
-
-    fn finish(&mut self) -> Result<()> {
-        if self.completed {
-            return Ok(());
-        }
-        if !self.started {
-            self.inner
-                .write_all(format!("{}\n", AgeArmor::BEGIN).as_bytes())
-                .map_err(AgeError::from)?;
-            self.started = true;
-        }
-        self.flush_pending()?;
-        self.inner
-            .write_all(format!("{}\n", AgeArmor::END).as_bytes())
-            .map_err(AgeError::from)?;
-        self.completed = true;
-        Ok(())
-    }
-
-    fn flush_pending(&mut self) -> Result<()> {
-        if self.pending_length == 0 {
-            return Ok(());
-        }
-        let pending = self
-            .pending
-            .get(..self.pending_length)
-            .ok_or(AgeError::Crypto("armor line is out of range"))?;
-        let line = STANDARD.encode(pending);
-        self.inner
-            .write_all(line.as_bytes())
-            .map_err(AgeError::from)?;
-        self.inner.write_all(b"\n").map_err(AgeError::from)?;
-        if let Some(pending) = self.pending.get_mut(..self.pending_length) {
-            pending.zeroize();
-        }
-        self.pending_length = 0;
-        Ok(())
-    }
-}
-
-impl<W: Write> Write for ArmorWriter<'_, W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.completed {
-            return Err(io::Error::other("armor writer is closed"));
-        }
-        if !self.started {
-            self.inner
-                .write_all(format!("{}\n", AgeArmor::BEGIN).as_bytes())?;
-            self.started = true;
-        }
-        let mut offset = 0usize;
-        while offset < bytes.len() {
-            let available = ARMOR_BINARY_LINE_LENGTH
-                .checked_sub(self.pending_length)
-                .ok_or_else(|| io::Error::other("armor line length overflow"))?;
-            let copied = available.min(bytes.len() - offset);
-            let destination_start = self.pending_length;
-            let destination_end = destination_start
-                .checked_add(copied)
-                .ok_or_else(|| io::Error::other("armor line length overflow"))?;
-            let destination = self
-                .pending
-                .get_mut(destination_start..destination_end)
-                .ok_or_else(|| io::Error::other("armor line is out of range"))?;
-            let source = bytes
-                .get(offset..offset + copied)
-                .ok_or_else(|| io::Error::other("armor input is out of range"))?;
-            destination.copy_from_slice(source);
-            self.pending_length = destination_end;
-            offset = offset
-                .checked_add(copied)
-                .ok_or_else(|| io::Error::other("armor input length overflow"))?;
-            if self.pending_length == ARMOR_BINARY_LINE_LENGTH {
-                self.flush_pending().map_err(age_error_into_io)?;
-            }
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
 }
 
 #[cfg(test)]

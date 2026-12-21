@@ -98,11 +98,11 @@ pub(crate) fn x25519_base(secret: &[u8; 32]) -> [u8; 32] {
 pub(crate) fn x25519_shared(secret: &[u8; 32], point: &[u8; 32]) -> Option<Zeroizing<[u8; 32]>> {
     let secret = StaticSecret::from(*secret);
     let public = PublicKey::from(*point);
-    let shared = secret.diffie_hellman(&public).to_bytes();
-    if shared.iter().all(|value| *value == 0) {
+    let shared = secret.diffie_hellman(&public);
+    if !shared.was_contributory() {
         return None;
     }
-    Some(Zeroizing::new(shared))
+    Some(Zeroizing::new(shared.to_bytes()))
 }
 
 /// Derives a 32-byte scrypt key with age's label and parameters.

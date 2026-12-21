@@ -32,7 +32,7 @@ ssh = [
 aes = { version = "0.9", optional = true }
 base64 = ">=0.22, <0.24"
 cbc = { version = "0.2", features = ["alloc", "block-padding"], optional = true }
-chacha20poly1305 = { version = "0.11", features = ["reduced-round"] }
+chacha20poly1305 = "0.11"
 ctr = { version = "0.10", optional = true }
 des = { version = "0.9", features = ["zeroize"], optional = true }
 ed25519-dalek = { version = "3", features = ["alloc", "pkcs8"], optional = true }

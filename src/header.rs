@@ -109,11 +109,11 @@ pub(crate) fn parse_header(input: &[u8], options: AgeReadOptions) -> Result<(Par
     let version = cursor
         .read_line()?
         .ok_or(AgeError::InvalidHeader("empty header"))?;
-    if version.as_slice() != b"age-encryption.org/v1" {
+    if version != b"age-encryption.org/v1" {
         return Err(AgeError::InvalidHeader("unsupported version"));
     }
     let mut prefix = Vec::new();
-    append_bounded(&mut prefix, &version, b'\n', options.max_header_bytes)?;
+    append_bounded(&mut prefix, version, b'\n', options.max_header_bytes)?;
     let mut stanzas = Vec::new();
 
     loop {
@@ -161,8 +161,8 @@ pub(crate) fn parse_header(input: &[u8], options: AgeReadOptions) -> Result<(Par
         if stanzas.len() >= options.max_stanzas {
             return Err(AgeError::LimitExceeded("too many recipient stanzas"));
         }
-        append_bounded(&mut prefix, &line, b'\n', options.max_header_bytes)?;
-        let text = std::str::from_utf8(&line)
+        append_bounded(&mut prefix, line, b'\n', options.max_header_bytes)?;
+        let text = std::str::from_utf8(line)
             .map_err(|_| AgeError::InvalidHeader("recipient stanza is not ASCII"))?;
         let stanza_text = text
             .get(3..)
@@ -193,8 +193,8 @@ pub(crate) fn parse_header(input: &[u8], options: AgeReadOptions) -> Result<(Par
             if body_line.len() > 64 {
                 return Err(AgeError::InvalidHeader("recipient body line is too long"));
             }
-            append_bounded(&mut prefix, &body_line, b'\n', options.max_header_bytes)?;
-            let body_text = std::str::from_utf8(&body_line)
+            append_bounded(&mut prefix, body_line, b'\n', options.max_header_bytes)?;
+            let body_text = std::str::from_utf8(body_line)
                 .map_err(|_| AgeError::InvalidHeader("recipient body is not ASCII"))?;
             encoded_body.push_str(body_text);
             if body_line.len() < 64 {
@@ -262,7 +262,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn read_line(&mut self) -> Result<Option<Vec<u8>>> {
+    fn read_line(&mut self) -> Result<Option<&'a [u8]>> {
         let start = self.offset;
         let limit = self.input.len().min(self.max_header_bytes);
         let relative_end = self
@@ -293,7 +293,7 @@ impl<'a> Cursor<'a> {
         self.offset = end
             .checked_add(1)
             .ok_or(AgeError::InvalidHeader("header offset overflow"))?;
-        Ok(Some(line.to_vec()))
+        Ok(Some(line))
     }
 }
 

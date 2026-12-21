@@ -42,7 +42,7 @@ mod pq_tests;
 #[cfg(test)]
 mod tests;
 
-pub use codec::{AgeArmor, AgeArmorReader, maximum_armored_characters};
+pub use codec::{AgeArmor, AgeArmorReader, AgeArmorWriter, maximum_armored_characters};
 pub use error::{AgeError, Error, Result};
 pub use file::{
     AgeFile, HeaderInspection, PostQuantumStatus, decrypt, decrypt_armored,
@@ -125,6 +125,12 @@ pub struct AgeKey {
     pub public_key: String,
     /// The native age Bech32 secret key.
     pub private_key: String,
+}
+
+impl Drop for AgeKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.private_key);
+    }
 }
 
 impl std::fmt::Debug for AgeKey {

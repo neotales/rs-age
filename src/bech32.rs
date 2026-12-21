@@ -4,6 +4,16 @@ use crate::error::{AgeError, Result};
 
 const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
+const DECODE_TABLE: [u8; 128] = {
+    let mut table = [0xffu8; 128];
+    let mut index = 0u8;
+    while (index as usize) < CHARSET.len() {
+        table[CHARSET[index as usize] as usize] = index;
+        index += 1;
+    }
+    table
+};
+
 /// Encodes bytes with a lower-case Bech32 human-readable part.
 ///
 /// # Errors
@@ -118,10 +128,8 @@ pub fn decode(value: &str) -> Result<(String, Vec<u8>)> {
 }
 
 fn decode_charset(value: u8) -> Option<u8> {
-    CHARSET
-        .iter()
-        .position(|character| *character == value)
-        .and_then(|index| u8::try_from(index).ok())
+    let decoded = *DECODE_TABLE.get(usize::from(value))?;
+    (decoded != 0xff).then_some(decoded)
 }
 
 fn convert_bits(data: &[u8], from_bits: u8, to_bits: u8, pad: bool) -> Result<Vec<u8>> {

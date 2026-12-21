@@ -1,10 +1,11 @@
 //! Strict base64 and ASCII-armor codecs used by age.
 
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 
 use base64::{
     Engine as _, engine::general_purpose::STANDARD, engine::general_purpose::STANDARD_NO_PAD,
 };
+use zeroize::Zeroize as _;
 
 use crate::{
     AgeReadOptions,
@@ -22,6 +23,9 @@ pub(crate) const STREAM_NONCE_SIZE: usize = 16;
 pub(crate) const STREAM_TAG_LENGTH: usize = 16;
 
 const ARMOR_LINE_LENGTH: usize = 64;
+const ARMOR_BINARY_LINE_LENGTH: usize = 48;
+const ARMOR_READ_BUF_CAPACITY: usize = 4096;
+const ARMOR_WRITE_BUF_CAPACITY: usize = 64 * 1024;
 const ARMOR_MAX_WHITESPACE: usize = 1024;
 /// Maximum prefix needed to recognize an armor begin marker, including CRLF.
 pub(crate) const ARMOR_PROBE_BYTES: usize = ARMOR_MAX_WHITESPACE * 2 + AgeArmor::BEGIN.len() + 2;
@@ -90,14 +94,18 @@ impl AgeArmor {
     /// Encodes binary age data using strict 64-column armor.
     #[must_use]
     pub fn encode(binary: &[u8]) -> String {
-        let body = STANDARD.encode(binary);
-        let mut result =
-            String::with_capacity(Self::BEGIN.len() + Self::END.len() + body.len() + 8);
+        let encoded_len = binary.len().div_ceil(3) * 4;
+        let line_count = encoded_len.div_ceil(ARMOR_LINE_LENGTH);
+        let capacity = Self::BEGIN.len() + 1 + encoded_len + line_count + Self::END.len() + 1;
+        let mut result = String::with_capacity(capacity);
         result.push_str(Self::BEGIN);
         result.push('\n');
-        for chunk in body.as_bytes().chunks(64) {
-            if let Ok(line) = std::str::from_utf8(chunk) {
-                result.push_str(line);
+        let mut line = [0u8; ARMOR_LINE_LENGTH];
+        for chunk in binary.chunks(ARMOR_BINARY_LINE_LENGTH) {
+            if let Ok(written) = STANDARD.encode_slice(chunk, &mut line)
+                && let Ok(text) = std::str::from_utf8(&line[..written])
+            {
+                result.push_str(text);
             }
             result.push('\n');
         }
@@ -188,7 +196,7 @@ impl<R: Read> AgeArmorReader<R> {
 
     fn with_limit(input: R, remaining: usize) -> Self {
         Self {
-            input: BufReader::with_capacity(4096, input),
+            input: BufReader::with_capacity(ARMOR_READ_BUF_CAPACITY, input),
             decoded: [0; 48],
             pending: 0..0,
             remaining,
@@ -263,24 +271,254 @@ impl<R: Read> Read for AgeArmorReader<R> {
                 AgeError::InvalidFormat("armor reader previously failed"),
             ));
         }
-        if self.pending.is_empty() {
-            if let Some(error) = self.trailer_error.take() {
-                self.failed = true;
-                return Err(crate::streaming::age_error_into_io(error));
+
+        let mut copied = 0usize;
+        while copied < output.len() {
+            if self.pending.is_empty() {
+                if let Some(error) = self.trailer_error.take() {
+                    if copied > 0 {
+                        self.trailer_error = Some(error);
+                        break;
+                    }
+                    self.failed = true;
+                    return Err(crate::streaming::age_error_into_io(error));
+                }
+                if self.done {
+                    break;
+                }
+                if let Err(error) = self.load_line() {
+                    if copied > 0 {
+                        self.trailer_error = Some(error);
+                        break;
+                    }
+                    self.failed = true;
+                    return Err(crate::streaming::age_error_into_io(error));
+                }
+                if self.pending.is_empty() {
+                    break;
+                }
             }
-            if self.done {
-                return Ok(0);
+            let count = (output.len() - copied).min(self.pending.len());
+            let start = self.pending.start;
+            output[copied..copied + count].copy_from_slice(&self.decoded[start..start + count]);
+            self.pending.start += count;
+            copied += count;
+        }
+        Ok(copied)
+    }
+}
+
+/// Incrementally encodes binary age data into strict 64-column ASCII armor.
+///
+/// Compose this writer with [`crate::AgeEncryptWriter`] to emit armored output
+/// without buffering the entire ciphertext. Call [`AgeArmorWriter::finish`] (or
+/// [`AgeArmorWriter::finish_and_get`]) after the final write to flush the
+/// trailing base64 line and closing marker.
+pub struct AgeArmorWriter<W: Write> {
+    output: Option<BufWriter<W>>,
+    pending: [u8; ARMOR_BINARY_LINE_LENGTH],
+    pending_len: usize,
+    started: bool,
+    finished: bool,
+    failed: bool,
+}
+
+impl<W: Write> std::fmt::Debug for AgeArmorWriter<W> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgeArmorWriter")
+            .field("pending_len", &self.pending_len)
+            .field("started", &self.started)
+            .field("finished", &self.finished)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<W: Write> AgeArmorWriter<W> {
+    /// Wraps a destination writer with an internal buffer.
+    pub fn new(output: W) -> Self {
+        Self {
+            output: Some(BufWriter::with_capacity(ARMOR_WRITE_BUF_CAPACITY, output)),
+            pending: [0u8; ARMOR_BINARY_LINE_LENGTH],
+            pending_len: 0,
+            started: false,
+            finished: false,
+            failed: false,
+        }
+    }
+
+    /// Returns whether the closing armor marker has been written and flushed.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Writes any remaining base64 line, emits the closing armor marker, and
+    /// flushes the internal buffer.
+    ///
+    /// This method is idempotent after a successful finish.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgeError::Io`] when writing or flushing fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the internal output buffer has already been taken, which
+    /// cannot happen through the public API.
+    pub fn finish(&mut self) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        if self.failed {
+            return Err(AgeError::Io(io::Error::other(
+                "armor writer previously failed",
+            )));
+        }
+        let result = (|| -> Result<()> {
+            self.write_begin_if_needed()?;
+            self.flush_pending()?;
+            let output = self
+                .output
+                .as_mut()
+                .expect("armor writer output is present");
+            output
+                .write_all(AgeArmor::END.as_bytes())
+                .map_err(AgeError::from)?;
+            output.write_all(b"\n").map_err(AgeError::from)?;
+            output.flush().map_err(AgeError::from)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.failed = true;
+            return result;
+        }
+        self.finished = true;
+        Ok(())
+    }
+
+    /// Finishes armor output and returns the underlying writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgeError::Io`] when finishing or unwrapping the buffer fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the internal output buffer has already been taken, which
+    /// cannot happen through the public API.
+    pub fn finish_and_get(mut self) -> Result<W> {
+        self.finish()?;
+        let buffered = self.output.take().expect("armor writer output is present");
+        buffered
+            .into_inner()
+            .map_err(|error| AgeError::Io(error.into_error()))
+    }
+
+    fn write_begin_if_needed(&mut self) -> Result<()> {
+        if !self.started {
+            let output = self
+                .output
+                .as_mut()
+                .expect("armor writer output is present");
+            output
+                .write_all(AgeArmor::BEGIN.as_bytes())
+                .map_err(AgeError::from)?;
+            output.write_all(b"\n").map_err(AgeError::from)?;
+            self.started = true;
+        }
+        Ok(())
+    }
+
+    fn flush_pending(&mut self) -> Result<()> {
+        if self.pending_len == 0 {
+            return Ok(());
+        }
+        let mut line = [0u8; ARMOR_LINE_LENGTH + 1];
+        let written = STANDARD
+            .encode_slice(&self.pending[..self.pending_len], &mut line)
+            .expect("up to 48 binary bytes always fit in 64 base64 bytes");
+        line[written] = b'\n';
+        let output = self
+            .output
+            .as_mut()
+            .expect("armor writer output is present");
+        let write_result = output.write_all(&line[..=written]).map_err(AgeError::from);
+        self.pending[..self.pending_len].zeroize();
+        self.pending_len = 0;
+        write_result
+    }
+}
+
+impl<W: Write> Write for AgeArmorWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.failed {
+            return Err(io::Error::other("armor writer previously failed"));
+        }
+        if self.finished {
+            return Err(io::Error::other("armor writer is closed"));
+        }
+        if let Err(error) = self.write_begin_if_needed() {
+            self.failed = true;
+            return Err(crate::streaming::age_error_into_io(error));
+        }
+
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            if self.pending_len == 0 && bytes.len() - offset >= ARMOR_BINARY_LINE_LENGTH {
+                let mut line = [0u8; ARMOR_LINE_LENGTH + 1];
+                let output = self
+                    .output
+                    .as_mut()
+                    .expect("armor writer output is present");
+                while bytes.len() - offset >= ARMOR_BINARY_LINE_LENGTH {
+                    let chunk = &bytes[offset..offset + ARMOR_BINARY_LINE_LENGTH];
+                    let written = STANDARD
+                        .encode_slice(chunk, &mut line)
+                        .expect("48 binary bytes always fit in 64 base64 bytes");
+                    line[written] = b'\n';
+                    if let Err(error) = output.write_all(&line[..=written]) {
+                        self.failed = true;
+                        return Err(error);
+                    }
+                    offset += ARMOR_BINARY_LINE_LENGTH;
+                }
+                continue;
             }
-            if let Err(error) = self.load_line() {
+            let available = ARMOR_BINARY_LINE_LENGTH - self.pending_len;
+            let copied = available.min(bytes.len() - offset);
+            self.pending[self.pending_len..self.pending_len + copied]
+                .copy_from_slice(&bytes[offset..offset + copied]);
+            self.pending_len += copied;
+            offset += copied;
+            if self.pending_len == ARMOR_BINARY_LINE_LENGTH
+                && let Err(error) = self.flush_pending()
+            {
                 self.failed = true;
                 return Err(crate::streaming::age_error_into_io(error));
             }
         }
-        let count = output.len().min(self.pending.len());
-        let start = self.pending.start;
-        output[..count].copy_from_slice(&self.decoded[start..start + count]);
-        self.pending.start += count;
-        Ok(count)
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("armor writer previously failed"));
+        }
+        self.output
+            .as_mut()
+            .expect("armor writer output is present")
+            .flush()
+            .inspect_err(|_| {
+                self.failed = true;
+            })
+    }
+}
+
+impl<W: Write> Drop for AgeArmorWriter<W> {
+    fn drop(&mut self) {
+        self.pending.zeroize();
     }
 }
 

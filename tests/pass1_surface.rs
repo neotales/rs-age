@@ -8,9 +8,9 @@ use std::{
 };
 
 use neotales_age::{
-    AgeArmor, AgeArmorReader, AgeDecryptReader, AgeDecryptReaderAt, AgeEncryptReader,
-    AgeEncryptWriter, AgeError, AgeFile, AgeIdentity, AgeReadOptions, AgeRecipient, Identity,
-    PostQuantumStatus, ReaderAt, Recipient, Result, Stanza,
+    AgeArmor, AgeArmorReader, AgeArmorWriter, AgeDecryptReader, AgeDecryptReaderAt,
+    AgeEncryptReader, AgeEncryptWriter, AgeError, AgeFile, AgeIdentity, AgeReadOptions,
+    AgeRecipient, Identity, PostQuantumStatus, ReaderAt, Recipient, Result, Stanza,
 };
 
 const CHUNK: usize = 64 * 1024;
@@ -617,4 +617,72 @@ fn unauthenticated_header_classifies_known_stanza_names_with_precedence() {
         PostQuantumStatus::Unknown
     );
     assert_eq!(status(&["test-grease"]), PostQuantumStatus::Unknown);
+}
+
+#[test]
+fn armor_writer_composes_with_encrypt_writer_and_reader_fills_large_buffers() {
+    let identity = AgeIdentity::generate_hybrid().expect("identity");
+    let recipient = identity.recipient().expect("recipient");
+    let plaintext = vec![0xab; CHUNK + 1234];
+
+    let armor = AgeArmorWriter::new(Vec::new());
+    let mut encryptor = AgeEncryptWriter::new(armor, &[recipient]).expect("encryptor");
+    encryptor.write_all(&plaintext).expect("write plaintext");
+    let mut armor = encryptor.finish_and_get().expect("finish encryptor");
+    assert!(!armor.is_finished());
+    armor.finish().expect("finish armor");
+    assert!(armor.is_finished());
+    let armored = armor.finish_and_get().expect("get armored bytes");
+
+    let mut armor_reader = AgeArmorReader::new(armored.as_slice());
+    let mut first_buf = vec![0u8; 4096];
+    let first_read = armor_reader.read(&mut first_buf).expect("batched read");
+    assert!(
+        first_read > 48,
+        "AgeArmorReader should fill multi-line buffers in one read (got {first_read})"
+    );
+
+    let mut decrypted = Vec::new();
+    let mut decryptor = AgeDecryptReader::new(AgeArmorReader::new(armored.as_slice()), &[identity])
+        .expect("decryptor");
+    decryptor.read_to_end(&mut decrypted).expect("decrypt");
+    assert_eq!(decrypted, plaintext);
+}
+
+#[test]
+fn decrypt_file_with_options_and_inspect_file_work_for_binary_and_armored() {
+    let identity = AgeIdentity::generate_hybrid().expect("identity");
+    let recipient = identity.recipient().expect("recipient");
+    let plaintext = vec![0x5c; 1024];
+
+    let dir = Scratch::new();
+    let bin_path = dir.0.join("inspect-bin.age");
+    let armor_path = dir.0.join("inspect-armor.age");
+    let out_path = dir.0.join("decrypt-opts.out");
+
+    let ciphertext = AgeFile::encrypt(&plaintext, &[recipient]).expect("encrypt");
+    fs::write(&bin_path, &ciphertext).expect("write binary");
+    fs::write(&armor_path, AgeArmor::encode(&ciphertext)).expect("write armored");
+
+    for path in [&bin_path, &armor_path] {
+        let inspection = AgeFile::inspect_file(path).expect("inspect file");
+        assert_eq!(inspection.post_quantum, PostQuantumStatus::Yes);
+        assert_eq!(inspection.stanza_types, vec!["mlkem768x25519"]);
+    }
+
+    let strict = AgeReadOptions::new().with_max_payload_bytes(512);
+    let err = AgeFile::decrypt_file_with_options(
+        &bin_path,
+        &out_path,
+        std::slice::from_ref(&identity),
+        strict,
+    )
+    .expect_err("limit exceeded");
+    assert!(matches!(err, AgeError::LimitExceeded(_)));
+    assert!(!out_path.exists());
+
+    let allowed = AgeReadOptions::new().with_max_payload_bytes(1024);
+    AgeFile::decrypt_file_with_options(&armor_path, &out_path, &[identity], allowed)
+        .expect("decrypt armored with options");
+    assert_eq!(fs::read(&out_path).expect("read decrypted"), plaintext);
 }

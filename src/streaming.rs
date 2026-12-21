@@ -17,7 +17,7 @@ use {
         ChaCha20Poly1305, Nonce,
         aead::{AeadInOut, KeyInit},
     },
-    zeroize::Zeroizing,
+    zeroize::{Zeroize as _, Zeroizing},
 };
 
 use crate::{
@@ -179,7 +179,7 @@ pub struct AgeEncryptWriter<W: Write> {
     output: Option<W>,
     cipher: ChaCha20Poly1305,
     counter: u64,
-    buffer: Vec<u8>,
+    buffer: Zeroizing<Vec<u8>>,
     finished: bool,
     failure: Option<io::ErrorKind>,
 }
@@ -230,7 +230,7 @@ impl<W: Write> AgeEncryptWriter<W> {
             output: Some(output),
             cipher,
             counter: 0,
-            buffer: Vec::with_capacity(ENCRYPTED_CHUNK_SIZE),
+            buffer: Zeroizing::new(Vec::with_capacity(ENCRYPTED_CHUNK_SIZE)),
             finished: false,
             failure: None,
         }
@@ -329,12 +329,10 @@ impl<W: Write> AgeEncryptWriter<W> {
             .expect("age encryption output is present")
             .write_all(&self.buffer)
         {
-            self.buffer.fill(0);
-            self.buffer.clear();
+            self.buffer.zeroize();
             return Err(AgeError::Io(error));
         }
-        self.buffer.fill(0);
-        self.buffer.clear();
+        self.buffer.zeroize();
         if !is_final {
             self.counter = next_counter;
         }
@@ -399,12 +397,6 @@ impl<W: Write> Write for AgeEncryptWriter<W> {
             .inspect_err(|error| {
                 self.failure = Some(error.kind());
             })
-    }
-}
-
-impl<W: Write> Drop for AgeEncryptWriter<W> {
-    fn drop(&mut self) {
-        self.buffer.fill(0);
     }
 }
 
@@ -579,8 +571,7 @@ impl<R: Read> AgeEncryptReader<R> {
         output[..count].copy_from_slice(source);
         self.encrypted_offset += count;
         if self.encrypted_offset == self.encrypted.len() {
-            self.encrypted.fill(0);
-            self.encrypted.clear();
+            self.encrypted.zeroize();
             self.encrypted_offset = 0;
         }
         Ok(count)
@@ -673,7 +664,7 @@ impl<R: Read> AgeDecryptReader<R> {
     ) -> Result<Self> {
         let options = options.validate()?;
         require_identities(identities)?;
-        let mut input = BufReader::with_capacity(4096, input);
+        let mut input = BufReader::with_capacity(ENCRYPTED_CHUNK_SIZE, input);
         let (header, _) = read_stream_header(&mut input, options)?;
         let file_key = unwrap_file_key(&header, identities)?;
         Self::from_buffered_file_key(input, &file_key, options)
@@ -684,7 +675,11 @@ impl<R: Read> AgeDecryptReader<R> {
         file_key: &[u8],
         options: AgeReadOptions,
     ) -> Result<Self> {
-        Self::from_buffered_file_key(BufReader::with_capacity(4096, input), file_key, options)
+        Self::from_buffered_file_key(
+            BufReader::with_capacity(ENCRYPTED_CHUNK_SIZE, input),
+            file_key,
+            options,
+        )
     }
 
     fn from_buffered_file_key(
@@ -742,7 +737,7 @@ impl<R: Read> AgeDecryptReader<R> {
         let options = options.validate()?;
         let cipher = cipher_from_key(payload_key)?;
         Ok(Self::with_cipher(
-            BufReader::with_capacity(4096, input),
+            BufReader::with_capacity(ENCRYPTED_CHUNK_SIZE, input),
             cipher,
             options,
         ))
@@ -834,7 +829,7 @@ impl<R: Read> AgeDecryptReader<R> {
         let count = self.pending.len().min(output.len());
         let source = &mut self.chunk[self.pending.start..self.pending.start + count];
         output[..count].copy_from_slice(source);
-        source.fill(0);
+        source.zeroize();
         self.pending.start += count;
         Ok(count)
     }
@@ -882,6 +877,7 @@ pub struct AgeDecryptReaderAt<R> {
     chunks: u64,
     plaintext_size: u64,
     cache: CachedChunk,
+    scratch: Zeroizing<Vec<u8>>,
     failure: Option<io::ErrorKind>,
 }
 
@@ -1014,6 +1010,7 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
                 index: final_index,
                 data: final_chunk,
             },
+            scratch: Zeroizing::new(Vec::new()),
             failure: None,
         })
     }
@@ -1091,6 +1088,7 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
                 index: final_index,
                 data: final_chunk,
             },
+            scratch: Zeroizing::new(Vec::new()),
             failure: None,
         })
     }
@@ -1246,28 +1244,31 @@ impl<R: ReaderAt> AgeDecryptReaderAt<R> {
         let encrypted_size = encrypted_size.min(ENCRYPTED_CHUNK_SIZE_U64);
         let encrypted_size = usize::try_from(encrypted_size)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "age chunk is too large"))?;
-        let mut encrypted = Zeroizing::new(vec![0u8; encrypted_size]);
-        read_full_at(
+        self.scratch.zeroize();
+        self.scratch.resize(encrypted_size, 0);
+        if let Err(error) = read_full_at(
             &mut self.source,
-            encrypted.as_mut_slice(),
+            self.scratch.as_mut_slice(),
             self.payload_offset
                 .checked_add(encrypted_offset)
                 .ok_or_else(|| io::Error::other("age encrypted offset overflow"))?,
-        )
-        .map_err(age_error_into_io)?;
+        ) {
+            self.scratch.zeroize();
+            return Err(age_error_into_io(error));
+        }
         if !decrypt_chunk(
             &self.cipher,
-            &mut encrypted,
+            &mut self.scratch,
             index,
             index + 1 == self.chunks,
         ) {
+            self.scratch.zeroize();
             return Err(age_error_into_io(AgeError::AuthenticationFailed));
         }
-        encrypted.truncate(encrypted_size - TAG_LENGTH);
-        self.cache = CachedChunk {
-            index,
-            data: encrypted,
-        };
+        self.scratch.truncate(encrypted_size - TAG_LENGTH);
+        std::mem::swap(&mut self.cache.data, &mut self.scratch);
+        self.scratch.zeroize();
+        self.cache.index = index;
         Ok(())
     }
 }
@@ -1531,12 +1532,66 @@ fn decrypt_chunk(
         .is_ok()
 }
 
+pub(crate) fn encrypt_slice_into(
+    plaintext: &[u8],
+    file_key: &[u8],
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    let chunk_count = if plaintext.is_empty() {
+        1usize
+    } else {
+        plaintext.len().div_ceil(CHUNK_SIZE)
+    };
+    let payload_bytes = PAYLOAD_NONCE_LENGTH
+        .checked_add(plaintext.len())
+        .and_then(|value| {
+            chunk_count
+                .checked_mul(TAG_LENGTH)
+                .and_then(|tags| value.checked_add(tags))
+        })
+        .ok_or(AgeError::LimitExceeded("payload is too large"))?;
+    output.reserve_exact(payload_bytes);
+
+    let nonce = Zeroizing::new(random_array::<PAYLOAD_NONCE_LENGTH>()?);
+    output.extend_from_slice(&nonce[..]);
+    let payload_key = Zeroizing::new(hkdf_sha256(file_key, &nonce[..], b"payload")?);
+    let cipher = cipher_from_key(&payload_key[..])?;
+
+    if plaintext.is_empty() {
+        let chunk_nonce = Nonce::from(build_chunk_nonce(0, true));
+        let tag = cipher
+            .encrypt_inout_detached(&chunk_nonce, b"", (&mut [][..]).into())
+            .map_err(|_| AgeError::Crypto("ChaCha20-Poly1305 encryption"))?;
+        output.extend_from_slice(tag.as_slice());
+        return Ok(());
+    }
+
+    let mut chunks = plaintext.chunks(CHUNK_SIZE).peekable();
+    let mut counter = 0u64;
+    while let Some(chunk) = chunks.next() {
+        let is_final = chunks.peek().is_none();
+        let start = output.len();
+        output.extend_from_slice(chunk);
+        let chunk_nonce = Nonce::from(build_chunk_nonce(counter, is_final));
+        let tag = cipher
+            .encrypt_inout_detached(&chunk_nonce, b"", (&mut output[start..]).into())
+            .map_err(|_| AgeError::Crypto("ChaCha20-Poly1305 encryption"))?;
+        output.extend_from_slice(tag.as_slice());
+        if !is_final {
+            counter = counter
+                .checked_add(1)
+                .ok_or(AgeError::Crypto("payload counter overflow"))?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn build_chunk_nonce(counter: u64, is_final: bool) -> [u8; 12] {
     let [b0, b1, b2, b3, b4, b5, b6, b7] = counter.to_be_bytes();
     [0, 0, 0, b0, b1, b2, b3, b4, b5, b6, b7, u8::from(is_final)]
 }
 
-fn read_stream_header(
+pub(crate) fn read_stream_header(
     input: &mut impl BufRead,
     options: AgeReadOptions,
 ) -> Result<(ParsedHeader, usize)> {
