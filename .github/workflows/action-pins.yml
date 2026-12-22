@@ -38,4 +38,4 @@ jobs:
       - uses: ./.github/actions/setup-vjs
 
       - name: Check every uses pin
-        run: vjs .github/scripts/check-action-pins.vts
+        run: vjs --allow-fs .github/scripts/check-action-pins.vts

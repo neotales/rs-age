@@ -155,7 +155,7 @@ jobs:
       - uses: ./.github/actions/setup-vjs
 
       - name: Check the declared minimum Rust version
-        run: vjs .github/scripts/check-msrv.vts
+        run: vjs --allow-all .github/scripts/check-msrv.vts
 
       - name: Test on the minimum supported Rust version
         run: mbx test --locked --all-targets --all-features

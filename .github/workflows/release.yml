@@ -130,7 +130,7 @@ jobs:
       - name: Compare the tag with Cargo.toml
         env:
           TAG: ${{ github.ref_name }}
-        run: vjs .github/scripts/check-tag-version.vts
+        run: vjs --allow-fs --allow-env .github/scripts/check-tag-version.vts
 
   publish:
     name: publish to crates.io
@@ -177,7 +177,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           set -euo pipefail
-          version=$(vjs .github/scripts/print-package-version.vts)
+          version=$(vjs --allow-fs .github/scripts/print-package-version.vts)
           code=$(curl -sS -o /dev/null -w '%{http_code}' \
             -H 'User-Agent: neotales-release (https://github.com/neotales)' \
             "https://crates.io/api/v1/crates/neotales-age/${version}" || echo 000)

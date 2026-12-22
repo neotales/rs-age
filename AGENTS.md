@@ -28,12 +28,15 @@ The `ssh` feature is enabled by default. Consumers can set
   Use Go age v1.4.0 with `AGE_BIN` and `AGE_KEYGEN_BIN` or put `age` and
   `age-keygen` on `PATH`. The passphrase test also needs GNU `timeout` and
   util-linux `script`. Missing tools fail the test.
-- Use VaelJS `0.0.0-alpha.15` to run `.github/scripts/check-action-pins.vts`,
-  `check-msrv.vts`, and `print-package-version.vts`. Run
-  `TAG=v0.1.0 vjs .github/scripts/check-tag-version.vts` (exit 0)
-  and `TAG=v0.1.1 vjs .github/scripts/check-tag-version.vts` (exit 1).
-  Run `manifest.vts` and `toml.vts` directly to check module loading. The version
-  scripts exercise both helpers against the manifest.
+- Use VaelJS `0.0.0-alpha.28` to run
+  `vjs --allow-fs .github/scripts/check-action-pins.vts`,
+  `vjs --allow-all .github/scripts/check-msrv.vts`, and
+  `vjs --allow-fs .github/scripts/print-package-version.vts`. Run
+  `TAG=v0.2.0 vjs --allow-fs --allow-env .github/scripts/check-tag-version.vts` (exit 0)
+  and `TAG=v0.2.1 vjs --allow-fs --allow-env .github/scripts/check-tag-version.vts` (exit 1).
+  Run `vjs --allow-fs .github/scripts/manifest.vts` and `vjs .github/scripts/toml.vts`
+  directly to check module loading. The version scripts exercise both helpers against
+  the manifest.
 
 ## Crate invariants
 

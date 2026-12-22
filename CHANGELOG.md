@@ -5,6 +5,28 @@ All notable changes to `neotales-age` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-21
+
+### Added
+
+- Add `AgeArmorWriter` for streaming strict 64-column ASCII armor encoding with internal 64 KiB buffering and zero per-line heap allocations.
+- Add `AgeFile::decrypt_file_with_options`, `AgeFile::inspect_file`, and `AgeFile::inspect_file_with_options` for bounded file decryption and non-buffering header inspection on disk.
+
+### Security
+
+- Implement `Drop` for `AgeKey` to zeroize `private_key` on drop.
+- Wrap `AgeEncryptWriter`'s internal plaintext buffer in `Zeroizing<Vec<u8>>` and replace `.fill(0)` wipes with `zeroize::Zeroize::zeroize` across streaming readers and writers.
+- Use constant-time `SharedSecret::was_contributory()` in `x25519_shared`.
+- Construct STREAM chunk nonces directly in `build_chunk_nonce` without mutating a hard-coded zero array.
+- Close the temporary output file handle before renaming in `AgeFile::encrypt_file` for Windows compatibility.
+
+### Changed
+
+- Optimize one-shot `AgeFile::encrypt` / `AgeFile::encrypt_with_recipients` to pre-size exact output capacity and encrypt chunks in place without intermediate copies.
+- Batch multi-line reads in `AgeArmorReader`, size `AgeDecryptReader`'s buffer to a full STREAM chunk, reuse a scratch buffer in `AgeDecryptReaderAt::load_chunk`, stream armored headers in `AgeFile::inspect_with_options`, avoid per-line allocations in header parsing, and use an O(1) lookup table for Bech32 decoding.
+- Upgrade `neotales-x509` to `0.2`, widen `base64` to `>=0.22, <0.24`, relax non-security patch floors, update `hpke` to `0.15.3`, and drop unused `chacha20poly1305` `reduced-round` feature.
+- Upgrade VaelJS to `0.0.0-alpha.28` in CI and local scripts, switch CI to `mbx` + `mold`, and add CodeQL, Dependabot, and cross-OS Forge evaluation workflows.
+
 ## [0.1.0] - 2026-12-12
 
 ### Security
