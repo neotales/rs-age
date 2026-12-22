@@ -573,9 +573,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-x509"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4edcba810f31670bf4c3737749071318fa253ab11eda976f8a02ceb5b10f0502"
+checksum = "611248c29bffb793237a7f6e7152c16788c5b756570ae65070ac2433d83bc991"
 dependencies = [
  "blowfish",
  "sha2",
